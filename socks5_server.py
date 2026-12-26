@@ -7,10 +7,10 @@ Supports:
 - Compact fixed-height terminal dashboard (latest 10 log lines, no endless scroll)
 - Live traffic counters (In=MB / Out=MB) across TCP and UDP
 - OLED screensaver mode: after idle timeout (default 60s), blanks screen and blinks
-  a dim '*' at random positions; tap/click or press any key to return to the
-  live dashboard with all accumulated logs & traffic intact.
-- Safe for embedded Python runtimes (e.g., iOS a-Shell / a-Shell mini):
-  avoids os.system() re-entrancy and cleans up executor threads on exit.
+  a dim '*' at random positions; tap/click or press any key (or Enter) to return
+  to the live dashboard with all accumulated logs & traffic intact.
+- Safe for embedded Python runtimes (iOS a-Shell / a-Shell mini):
+  never blocks the asyncio event loop on stdin.
 """
 
 from __future__ import annotations
@@ -19,13 +19,12 @@ import argparse
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
-import os
 import random
-import select
 import shutil
 import socket
 import struct
 import sys
+import threading
 import time
 from typing import Deque, Optional, Tuple
 
@@ -587,38 +586,59 @@ async def handle_client(
 
 
 class _TerminalUI:
-    """Fixed-height dashboard + OLED screensaver using safe non-blocking stdin polling."""
+    """Fixed-height dashboard + OLED screensaver.
+
+    Uses a daemon thread for stdin reads so the asyncio event loop can NEVER
+    block on a-Shell's virtual terminal fd.
+    """
 
     def __init__(self, config: Socks5Config, stats: ServerStats) -> None:
         self.config = config
         self.stats = stats
         self.last_interaction = time.monotonic()
         self.in_screensaver = False
+        self._stop_input = threading.Event()
         self._orig_termios = None
         self._stdin_fd: Optional[int] = None
         self._blink_visible = True
         self._star_pos: Tuple[int, int] = (2, 2)
         self._last_star_move = 0.0
+        self._force_redraw = True
+
+    def _input_worker(self) -> None:
+        """Background daemon thread listening for any keypress or ANSI mouse tap."""
+        while not self._stop_input.is_set():
+            try:
+                ch = sys.stdin.read(1)
+            except Exception:
+                return
+            if not ch:
+                return
+            self.last_interaction = time.monotonic()
+            if self.in_screensaver:
+                self.in_screensaver = False
+                self._force_redraw = True
 
     def setup(self) -> None:
         if termios is not None and sys.stdin.isatty():
             try:
                 self._stdin_fd = sys.stdin.fileno()
                 self._orig_termios = termios.tcgetattr(self._stdin_fd)
-                # Disable canonical buffering & echo, while keeping ISIG (Ctrl+C) intact
                 attrs = termios.tcgetattr(self._stdin_fd)
                 attrs[3] &= ~(termios.ICANON | termios.ECHO)
-                attrs[6][termios.VMIN] = 0
-                attrs[6][termios.VTIME] = 0
                 termios.tcsetattr(self._stdin_fd, termios.TCSANOW, attrs)
             except Exception:
                 self._stdin_fd = None
 
-        # Clear screen, hide cursor, enable ANSI mouse click reporting
+        if sys.stdin.isatty():
+            t = threading.Thread(target=self._input_worker, daemon=True)
+            t.start()
+
         sys.stdout.write("\x1b[2J\x1b[H\x1b[?25l\x1b[?1000h\x1b[?1006h")
         sys.stdout.flush()
 
     def teardown(self) -> None:
+        self._stop_input.set()
         if self._orig_termios is not None and self._stdin_fd is not None and termios is not None:
             try:
                 termios.tcsetattr(self._stdin_fd, termios.TCSANOW, self._orig_termios)
@@ -627,23 +647,10 @@ class _TerminalUI:
         sys.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\n")
         sys.stdout.flush()
 
-    def _poll_input(self) -> bool:
-        """Return True if any key/tap input arrived on stdin (non-blocking, no add_reader)."""
-        if self._stdin_fd is None:
-            return False
-        try:
-            ready, _, _ = select.select([self._stdin_fd], [], [], 0)
-            if not ready:
-                return False
-            data = os.read(self._stdin_fd, 64)
-            return bool(data)
-        except Exception:
-            return False
-
     def _render_dashboard(self) -> None:
         auth_mode = "user/pass" if self.config.auth_required else "no-auth"
         ip_mode = "IPv4" if self.config.ipv4_only else "dual"
-        term_cols = max(32, shutil.get_terminal_size(fallback=(72, 20)).columns)
+        term_cols = max(32, shutil.get_terminal_size(fallback=(48, 20)).columns)
         width = min(78, term_cols)
 
         lines = [
@@ -684,14 +691,13 @@ class _TerminalUI:
         self.setup()
         last_render = 0.0
         try:
+            # Always draw dashboard immediately on startup
+            self._render_dashboard()
+            last_render = time.monotonic()
+            self._force_redraw = False
+
             while True:
                 now = time.monotonic()
-                if self._poll_input():
-                    self.last_interaction = now
-                    if self.in_screensaver:
-                        self.in_screensaver = False
-                        last_render = 0.0  # redraw dashboard immediately
-
                 if (
                     self.config.screensaver_sec > 0
                     and not self.in_screensaver
@@ -699,19 +705,23 @@ class _TerminalUI:
                 ):
                     self.in_screensaver = True
                     self._last_star_move = 0.0
-                    last_render = 0.0
+                    self._force_redraw = True
 
                 interval = 1.0 if self.in_screensaver else 0.5
-                if now - last_render >= interval:
+                if self._force_redraw or (now - last_render) >= interval:
                     if self.in_screensaver:
                         self._render_screensaver()
                     else:
                         self._render_dashboard()
                     last_render = now
+                    self._force_redraw = False
 
-                await asyncio.sleep(0.15)
+                await asyncio.sleep(0.2)
         except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            sys.stdout.write(f"\n[UI ERR] {exc}\n")
+            sys.stdout.flush()
         finally:
             self.teardown()
 
@@ -803,7 +813,6 @@ def main() -> None:
         plain_log=args.plain,
         screensaver_sec=args.screensaver,
     )
-    # Explicit event loop management avoids a-Shell Python 3.13 asyncio.run() SIGINT thread-state bugs
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     task = loop.create_task(run_server(config))
