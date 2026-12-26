@@ -6,7 +6,10 @@ Supports:
 - Optional username/password authentication (RFC 1929)
 - Compact fixed-height terminal dashboard (latest 10 log lines, no endless scroll)
 - Live traffic counters (In=MB / Out=MB) across TCP and UDP
-- Half-close (EOF) safe bidirectional relaying & optional IPv4-only mode
+- OLED screensaver mode: after idle timeout (default 60s), hides the a-Shell
+  on-screen keyboard (via `hideKeyboard` if available), blanks screen, and blinks
+  a dim '*' at random positions; tap/click or press any key to return to the
+  live dashboard with all accumulated logs & traffic intact.
 """
 
 from __future__ import annotations
@@ -16,16 +19,27 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 import logging
+import os
+import random
+import shutil
 import socket
 import struct
 import sys
 import time
 from typing import Deque, Optional, Tuple
 
+try:
+    import termios
+    import tty
+except ImportError:  # Windows
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
+
 SOCKS_VERSION = 5
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9876
 DEFAULT_LOG_LINES = 10
+DEFAULT_SCREENSAVER_SEC = 60
 
 # Auth methods (RFC 1928)
 AUTH_NONE = 0x00
@@ -63,6 +77,7 @@ class Socks5Config:
         buffer_size: int = 65536,
         log_lines: int = DEFAULT_LOG_LINES,
         plain_log: bool = False,
+        screensaver_sec: int = DEFAULT_SCREENSAVER_SEC,
     ) -> None:
         self.host = host
         self.port = port
@@ -73,6 +88,7 @@ class Socks5Config:
         self.buffer_size = buffer_size
         self.log_lines = max(1, log_lines)
         self.plain_log = plain_log
+        self.screensaver_sec = max(0, screensaver_sec)
 
     @property
     def auth_required(self) -> bool:
@@ -118,6 +134,16 @@ class ServerStats:
         return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+def _try_hide_ashell_keyboard() -> None:
+    """Invoke a-Shell's built-in `hideKeyboard` command when available (no-op elsewhere)."""
+    if sys.platform == "win32":
+        return
+    try:
+        os.system("hideKeyboard >/dev/null 2>&1")
+    except Exception:
+        pass
+
+
 def _encode_addr(host: str, port: int) -> bytes:
     """Encode IPv4, IPv6, or domain name into SOCKS5 ATYP + ADDR + PORT bytes."""
     try:
@@ -149,7 +175,6 @@ def _parse_udp_packet(data: bytes) -> Optional[Tuple[int, str, int, bytes]]:
         return None
     rsv1, rsv2, frag, atyp = struct.unpack("!BBBB", data[:4])
     if rsv1 != 0 or rsv2 != 0 or frag != 0:
-        # Fragmented UDP datagrams (FRAG != 0) are dropped per RFC 1928
         return None
 
     idx = 4
@@ -340,7 +365,6 @@ class _ClientUDPRelay(asyncio.DatagramProtocol):
     def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
         if self._closed:
             return
-        # Basic source IP check to prevent third-party relay hijacking
         if self.allowed_client_ip and addr[0] != self.allowed_client_ip:
             return
         self.client_addr = addr
@@ -479,7 +503,6 @@ async def _handle_udp_associate(
     stats.add_event(f"[UDP] {peer_ip} relay :{udp_port}", config.plain_log)
 
     try:
-        # RFC 1928: UDP association terminates when the TCP control connection closes
         while await c_reader.read(1024):
             pass
     except (ConnectionResetError, OSError, asyncio.CancelledError):
@@ -576,28 +599,139 @@ async def handle_client(
         await _safe_close(c_writer)
 
 
-async def _dashboard_loop(config: Socks5Config, stats: ServerStats) -> None:
-    """Render a fixed-height terminal dashboard without scrolling."""
-    auth_mode = "user/pass" if config.auth_required else "no-auth"
-    ip_mode = "IPv4" if config.ipv4_only else "dual"
-    try:
-        while True:
-            lines = [
-                f"SOCKS5 {config.host}:{config.port} | auth={auth_mode} | mode={ip_mode} | up {stats.uptime_str}",
-                f"Traffic: In={stats.in_mb:.2f} MB  Out={stats.out_mb:.2f} MB | TCP:{stats.active_tcp}({stats.total_tcp}) UDP:{stats.active_udp}({stats.total_udp}) ERR:{stats.errors}",
-                "-" * 72,
-            ]
-            recent = list(stats.events)
-            # Pad to fixed height so old lines are cleanly overwritten
-            for i in range(config.log_lines):
-                lines.append(recent[i][:78] if i < len(recent) else "")
+class _TerminalUI:
+    """Manages fixed-height dashboard, OLED screensaver, and tap/key wake-up."""
 
-            frame = "\x1b[H" + "\n".join(f"{line}\x1b[K" for line in lines) + "\x1b[J"
-            sys.stdout.write(frame)
-            sys.stdout.flush()
-            await asyncio.sleep(0.5)
-    except asyncio.CancelledError:
-        pass
+    def __init__(self, config: Socks5Config, stats: ServerStats) -> None:
+        self.config = config
+        self.stats = stats
+        self.last_interaction = time.monotonic()
+        self.in_screensaver = False
+        self._wake_event = asyncio.Event()
+        self._orig_termios = None
+        self._stdin_fd: Optional[int] = None
+        self._reader_attached = False
+        self._blink_visible = True
+        self._star_pos: Tuple[int, int] = (2, 2)
+        self._last_star_move = 0.0
+
+    def _on_stdin_ready(self) -> None:
+        if self._stdin_fd is None:
+            return
+        try:
+            data = os.read(self._stdin_fd, 64)
+        except OSError:
+            return
+        if not data:
+            return
+        self.last_interaction = time.monotonic()
+        if self.in_screensaver:
+            self.in_screensaver = False
+            self._wake_event.set()
+
+    def setup(self, loop: asyncio.AbstractEventLoop) -> None:
+        if termios is not None and tty is not None and sys.stdin.isatty():
+            try:
+                self._stdin_fd = sys.stdin.fileno()
+                self._orig_termios = termios.tcgetattr(self._stdin_fd)
+                tty.setcbreak(self._stdin_fd)
+                attrs = termios.tcgetattr(self._stdin_fd)
+                attrs[3] &= ~termios.ECHO
+                termios.tcsetattr(self._stdin_fd, termios.TCSADRAIN, attrs)
+                loop.add_reader(self._stdin_fd, self._on_stdin_ready)
+                self._reader_attached = True
+            except Exception:
+                self._stdin_fd = None
+
+        sys.stdout.write("\x1b[2J\x1b[H\x1b[?25l\x1b[?1000h\x1b[?1006h")
+        sys.stdout.flush()
+
+    def teardown(self, loop: asyncio.AbstractEventLoop) -> None:
+        if self._reader_attached and self._stdin_fd is not None:
+            try:
+                loop.remove_reader(self._stdin_fd)
+            except Exception:
+                pass
+            self._reader_attached = False
+        if self._orig_termios is not None and self._stdin_fd is not None and termios is not None:
+            try:
+                termios.tcsetattr(self._stdin_fd, termios.TCSADRAIN, self._orig_termios)
+            except Exception:
+                pass
+        sys.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\n")
+        sys.stdout.flush()
+
+    def _render_dashboard(self) -> None:
+        auth_mode = "user/pass" if self.config.auth_required else "no-auth"
+        ip_mode = "IPv4" if self.config.ipv4_only else "dual"
+        term_cols = max(32, shutil.get_terminal_size(fallback=(72, 20)).columns)
+        width = min(78, term_cols)
+
+        lines = [
+            f"SOCKS5 {self.config.host}:{self.config.port} | {auth_mode} | {ip_mode} | up {self.stats.uptime_str}",
+            f"In={self.stats.in_mb:.2f} MB  Out={self.stats.out_mb:.2f} MB | TCP:{self.stats.active_tcp}({self.stats.total_tcp}) UDP:{self.stats.active_udp}({self.stats.total_udp}) ERR:{self.stats.errors}",
+            "-" * min(72, width),
+        ]
+        recent = list(self.stats.events)
+        for i in range(self.config.log_lines):
+            lines.append(recent[i][:width] if i < len(recent) else "")
+
+        frame = "\x1b[H" + "\n".join(f"{line[:width]}\x1b[K" for line in lines) + "\x1b[J"
+        sys.stdout.write(frame)
+        sys.stdout.flush()
+
+    def _render_screensaver(self) -> None:
+        now = time.monotonic()
+        size = shutil.get_terminal_size(fallback=(40, 20))
+        max_row = max(2, size.lines - 1)
+        max_col = max(2, size.columns - 1)
+
+        if now - self._last_star_move >= 2.0:
+            self._star_pos = (random.randint(1, max_row), random.randint(1, max_col))
+            self._last_star_move = now
+            self._blink_visible = True
+        else:
+            self._blink_visible = not self._blink_visible
+
+        row, col = self._star_pos
+        if self._blink_visible:
+            frame = f"\x1b[2J\x1b[{row};{col}H\x1b[90m*\x1b[0m"
+        else:
+            frame = "\x1b[2J\x1b[H"
+        sys.stdout.write(frame)
+        sys.stdout.flush()
+
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        self.setup(loop)
+        try:
+            while True:
+                now = time.monotonic()
+                if (
+                    self.config.screensaver_sec > 0
+                    and not self.in_screensaver
+                    and (now - self.last_interaction) >= self.config.screensaver_sec
+                ):
+                    self.in_screensaver = True
+                    self._last_star_move = 0.0
+                    _try_hide_ashell_keyboard()
+
+                if self.in_screensaver:
+                    self._render_screensaver()
+                    sleep_sec = 1.0
+                else:
+                    self._render_dashboard()
+                    sleep_sec = 0.5
+
+                self._wake_event.clear()
+                try:
+                    await asyncio.wait_for(self._wake_event.wait(), timeout=sleep_sec)
+                except (TimeoutError, asyncio.TimeoutError):
+                    pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self.teardown(loop)
 
 
 async def run_server(config: Socks5Config) -> None:
@@ -611,11 +745,10 @@ async def run_server(config: Socks5Config) -> None:
 
     stats.add_event(f"[SYS] Listening on {config.host}:{config.port} (TCP+UDP)", config.plain_log)
 
-    dashboard_task: Optional[asyncio.Task[None]] = None
+    ui_task: Optional[asyncio.Task[None]] = None
     if not config.plain_log and sys.stdout.isatty():
-        sys.stdout.write("\x1b[2J\x1b[H")
-        sys.stdout.flush()
-        dashboard_task = asyncio.create_task(_dashboard_loop(config, stats))
+        ui = _TerminalUI(config, stats)
+        ui_task = asyncio.create_task(ui.run())
     elif not config.plain_log:
         print(f"SOCKS5 listening on {config.host}:{config.port} (non-TTY, using plain log)", flush=True)
         config.plain_log = True
@@ -624,14 +757,14 @@ async def run_server(config: Socks5Config) -> None:
         async with server:
             await server.serve_forever()
     finally:
-        if dashboard_task is not None:
-            dashboard_task.cancel()
-            await asyncio.gather(dashboard_task, return_exceptions=True)
+        if ui_task is not None:
+            ui_task.cancel()
+            await asyncio.gather(ui_task, return_exceptions=True)
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Zero-dependency asyncio SOCKS5 proxy server with TCP+UDP and live dashboard."
+        description="Zero-dependency asyncio SOCKS5 proxy server with TCP+UDP, dashboard, and OLED screensaver."
     )
     parser.add_argument(
         "--host",
@@ -659,9 +792,15 @@ def parse_args() -> argparse.Namespace:
         help=f"Number of recent log lines in dashboard (default: {DEFAULT_LOG_LINES})",
     )
     parser.add_argument(
+        "--screensaver",
+        type=int,
+        default=DEFAULT_SCREENSAVER_SEC,
+        help=f"Idle seconds before OLED screensaver activates; 0 to disable (default: {DEFAULT_SCREENSAVER_SEC})",
+    )
+    parser.add_argument(
         "--plain",
         action="store_true",
-        help="Disable fixed dashboard and print plain scrolling logs",
+        help="Disable fixed dashboard/screensaver and print plain scrolling logs",
     )
     args = parser.parse_args()
     if (args.user is None) != (args.password is None):
@@ -680,6 +819,7 @@ def main() -> None:
         ipv4_only=args.ipv4_only,
         log_lines=args.lines,
         plain_log=args.plain,
+        screensaver_sec=args.screensaver,
     )
     try:
         asyncio.run(run_server(config))
