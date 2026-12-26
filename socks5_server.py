@@ -592,9 +592,17 @@ class _TerminalUI:
     block on a-Shell's virtual terminal fd.
     """
 
-    def __init__(self, config: Socks5Config, stats: ServerStats) -> None:
+    def __init__(
+        self,
+        config: Socks5Config,
+        stats: ServerStats,
+        loop: asyncio.AbstractEventLoop,
+        stop_event: asyncio.Event,
+    ) -> None:
         self.config = config
         self.stats = stats
+        self.loop = loop
+        self.stop_event = stop_event
         self.last_interaction = time.monotonic()
         self.in_screensaver = False
         self._stop_input = threading.Event()
@@ -605,8 +613,15 @@ class _TerminalUI:
         self._last_star_move = 0.0
         self._force_redraw = True
 
+    def _request_stop(self) -> None:
+        self._stop_input.set()
+        try:
+            self.loop.call_soon_threadsafe(self.stop_event.set)
+        except RuntimeError:
+            pass
+
     def _input_worker(self) -> None:
-        """Background daemon thread listening for any keypress or ANSI mouse tap."""
+        """Background daemon thread listening for keypresses, ANSI taps, Ctrl+C, or q."""
         while not self._stop_input.is_set():
             try:
                 ch = sys.stdin.read(1)
@@ -614,10 +629,17 @@ class _TerminalUI:
                 return
             if not ch:
                 return
+            # Handle raw Ctrl+C (0x03) directly (a-Shell sends 0x03 on stdin in non-canonical mode)
+            if ch == "\x03":
+                self._request_stop()
+                return
             self.last_interaction = time.monotonic()
             if self.in_screensaver:
                 self.in_screensaver = False
                 self._force_redraw = True
+            elif ch in ("q", "Q"):
+                self._request_stop()
+                return
 
     def setup(self) -> None:
         if termios is not None and sys.stdin.isatty():
@@ -634,7 +656,7 @@ class _TerminalUI:
             t = threading.Thread(target=self._input_worker, daemon=True)
             t.start()
 
-        sys.stdout.write("\x1b[2J\x1b[H\x1b[?25l\x1b[?1000h\x1b[?1006h")
+        sys.stdout.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?1000h\x1b[?1006h")
         sys.stdout.flush()
 
     def teardown(self) -> None:
@@ -644,7 +666,7 @@ class _TerminalUI:
                 termios.tcsetattr(self._stdin_fd, termios.TCSANOW, self._orig_termios)
             except Exception:
                 pass
-        sys.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\n")
+        sys.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l\n")
         sys.stdout.flush()
 
     def _render_dashboard(self) -> None:
@@ -654,7 +676,7 @@ class _TerminalUI:
         width = min(78, term_cols)
 
         lines = [
-            f"SOCKS5 {self.config.host}:{self.config.port} | {auth_mode} | {ip_mode} | up {self.stats.uptime_str}",
+            f"SOCKS5 {self.config.host}:{self.config.port} | {auth_mode} | {ip_mode} | up {self.stats.uptime_str} | q:quit",
             f"In={self.stats.in_mb:.2f} MB  Out={self.stats.out_mb:.2f} MB | TCP:{self.stats.active_tcp}({self.stats.total_tcp}) UDP:{self.stats.active_udp}({self.stats.total_udp}) ERR:{self.stats.errors}",
             "-" * min(72, width),
         ]
@@ -727,6 +749,8 @@ class _TerminalUI:
 
 
 async def run_server(config: Socks5Config) -> None:
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
     stats = ServerStats(max_events=config.log_lines)
     server = await asyncio.start_server(
         lambda r, w: handle_client(r, w, config, stats),
@@ -739,7 +763,7 @@ async def run_server(config: Socks5Config) -> None:
 
     ui_task: Optional[asyncio.Task[None]] = None
     if not config.plain_log and sys.stdout.isatty():
-        ui = _TerminalUI(config, stats)
+        ui = _TerminalUI(config, stats, loop, stop_event)
         ui_task = asyncio.create_task(ui.run())
     elif not config.plain_log:
         print(f"SOCKS5 listening on {config.host}:{config.port} (non-TTY, using plain log)", flush=True)
@@ -747,7 +771,7 @@ async def run_server(config: Socks5Config) -> None:
 
     try:
         async with server:
-            await server.serve_forever()
+            await stop_event.wait()
     finally:
         if ui_task is not None:
             ui_task.cancel()
