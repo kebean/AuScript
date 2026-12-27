@@ -6,6 +6,7 @@ Lightweight SOCKS5 server (RFC 1928 / RFC 1929) for iOS a-Shell / a-Shell mini.
 - IPv4 only (outbound), optional username/password auth, TCP keepalive, half-close
 - Reopens the listening socket when iOS reclaims it while the app is suspended
 - 10-line fixed ANSI dashboard (alternate screen buffer) & OLED screensaver
+- Plays a silent file in short bursts so iOS keeps the server running in background
 - Safe forced shutdown (no hang on active clients, no pending task warnings)
 """
 
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 from collections import deque
 from dataclasses import dataclass
 import errno
@@ -35,6 +37,7 @@ except ImportError:
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9876
+DEFAULT_MEDIA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "silence.m4a")
 
 SOCKS_VERSION = 5
 AUTH_NO_AUTH = 0x00
@@ -60,6 +63,8 @@ HALF_CLOSE_IDLE = 30.0  # 한쪽이 닫힌 뒤 반대쪽이 조용해도 유지�
 LISTEN_CHECK_INTERVAL = 5.0  # 리슨 소켓 상태 점검 주기(초)
 LISTEN_RETRY_DELAY = 1.0  # 리슨 소켓 재오픈 재시도 간격(초)
 SUSPEND_GAP = 10.0  # 점검이 이만큼 늦어지면 앱이 일시 중단됐던 것으로 판단(초)
+MEDIA_RETRY_DELAY = 5.0  # 전화 등으로 재생할 수 없을 때 재시도 간격(초)
+BACKGROUND_RESERVE = 8.0  # iOS가 준 백그라운드 시간이 이보다 적게 남으면 포즈를 끝냄(초)
 
 
 @dataclass
@@ -72,6 +77,9 @@ class Socks5Config:
     lines: int = 10
     screensaver: int = 60
     plain: bool = False
+    media: str = DEFAULT_MEDIA
+    play_sec: float = 5.0
+    pause_sec: float = 5.0
 
 
 class Stats:
@@ -101,6 +109,224 @@ class Stats:
 
     def traffic_str(self) -> str:
         return f"In={self._fmt_mb(self.in_bytes)}  Out={self._fmt_mb(self.out_bytes)}"
+
+
+class MediaError(Exception):
+    pass
+
+
+class ObjC:
+    """ctypes로 iOS의 Objective-C 메서드를 호출하는 최소한의 도구."""
+
+    def __init__(self) -> None:
+        lib = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        ctypes.CDLL("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
+        for name, restype, argtypes in (
+            ("objc_getClass", ctypes.c_void_p, [ctypes.c_char_p]),
+            ("sel_registerName", ctypes.c_void_p, [ctypes.c_char_p]),
+            ("objc_autoreleasePoolPush", ctypes.c_void_p, []),
+            ("objc_autoreleasePoolPop", None, [ctypes.c_void_p]),
+        ):
+            function = getattr(lib, name)
+            function.restype = restype
+            function.argtypes = argtypes
+        self.lib = lib
+
+    def cls(self, name: str) -> int:
+        found = self.lib.objc_getClass(name.encode())
+        if not found:
+            raise MediaError(f"{name} not available")
+        return found
+
+    def send(self, target, selector: str, *args, restype=ctypes.c_void_p, argtypes=()):
+        # arm64에서는 objc_msgSend를 메서드의 실제 형식으로 바꿔 불러야 한다.
+        prototype = ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p, *argtypes)
+        function = ctypes.cast(self.lib.objc_msgSend, prototype)
+        return function(target, self.lib.sel_registerName(selector.encode()), *args)
+
+    def error_text(self, error: ctypes.c_void_p) -> str:
+        if not error.value:
+            return "unknown error"
+        description = self.send(error, "localizedDescription")
+        text = self.send(description, "UTF8String", restype=ctypes.c_char_p)
+        return (text or b"").decode("utf-8", "replace")
+
+
+class KeepAlivePlayer:
+    """무음 파일을 짧게 재생하고 쉬기를 반복해 iOS가 서버를 멈추지 않게 한다.
+
+    포즈 중에는 iOS가 앱을 멈출 수 있으므로 그동안만 백그라운드 작업을 걸어 둔다.
+    그 작업을 시간 안에 끝내지 않으면 앱이 강제 종료되므로 남은 시간을 확인한다.
+    """
+
+    MIX_WITH_OTHERS = 1
+
+    def __init__(self, config: Socks5Config, stats: Stats):
+        self.path = config.media
+        self.play_sec = config.play_sec
+        self.pause_sec = config.pause_sec
+        self.stats = stats
+        self.name = os.path.basename(config.media)
+        self.state = "off"  # off / on / retrying
+        self.suspended = 0  # iOS가 앱을 멈췄던 횟수
+        self._objc: Optional[ObjC] = None
+        self._player: Optional[int] = None
+        self._session: Optional[int] = None
+        self._app: Optional[int] = None
+        self._bg_task = 0
+        self._short_pause_logged = False
+
+    async def run(self) -> None:
+        if not self.path:
+            return
+        if not os.path.isfile(self.path):
+            self._error(f"file not found: {self.name}")
+            return
+        try:
+            self._load()
+        except (MediaError, OSError, AttributeError) as exc:
+            self._error(str(exc))
+            return
+
+        while True:
+            try:
+                self._play()
+            except MediaError as exc:
+                if self.state != "retrying":
+                    self.state = "retrying"
+                    self._error(f"{exc}, retrying")
+                # 재생이 안 되면 포즈 때 걸어 둔 작업으로 버티며 재시도한다.
+                if self._bg_task and self._background_time() < BACKGROUND_RESERVE:
+                    self._end_background_task()
+                await self._sleep(1.0 if self._bg_task else MEDIA_RETRY_DELAY)
+                continue
+            self._end_background_task()
+            if self.state != "on":
+                self.stats.log("KEEP", f"Keep-alive on: play {self.play_sec:g}s / pause {self.pause_sec:g}s")
+                self.state = "on"
+            await self._sleep(self.play_sec)
+            if self.pause_sec > 0:
+                await self._pause()
+
+    def close(self) -> None:
+        if self._objc is None:
+            return
+        self._release_player()
+        self._end_background_task()
+        if self._session:
+            self._objc.send(self._session, "setActive:error:", False, None, restype=ctypes.c_bool,
+                            argtypes=(ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p)))
+            self._set_mixing(0)
+            self._session = None
+        self.state = "off"
+
+    def _error(self, message: str) -> None:
+        self.stats.errors += 1
+        self.stats.log("ERR", f"Keep-alive: {message}")
+
+    async def _sleep(self, seconds: float) -> None:
+        """기다린다. 예정보다 크게 늦게 깨면 iOS가 앱을 멈췄던 것이다."""
+        started = time.time()
+        await asyncio.sleep(seconds)
+        late = time.time() - started - seconds
+        if late > SUSPEND_GAP:
+            self.suspended += 1
+            self.stats.log("KEEP", f"iOS suspended the app for {late:.0f}s")
+
+    async def _pause(self) -> None:
+        # 재생 중에 먼저 걸어야 포즈하자마자 앱이 멈추는 일을 막을 수 있다.
+        self._begin_background_task()
+        self._objc.send(self._player, "pause", restype=None)
+        remaining = self.pause_sec
+        while remaining > 0:
+            step = min(1.0, remaining)
+            await self._sleep(step)
+            remaining -= step
+            if remaining > 0 and self._background_time() < BACKGROUND_RESERVE:
+                if not self._short_pause_logged:
+                    self._short_pause_logged = True
+                    self.stats.log("KEEP", "Pause cut short: background time is running out")
+                return
+
+    def _background_time(self) -> float:
+        return self._objc.send(self._app, "backgroundTimeRemaining", restype=ctypes.c_double)
+
+    def _begin_background_task(self) -> None:
+        if not self._bg_task:
+            self._bg_task = self._objc.send(
+                self._app, "beginBackgroundTaskWithExpirationHandler:", None,
+                restype=ctypes.c_ulong, argtypes=(ctypes.c_void_p,))
+
+    def _end_background_task(self) -> None:
+        if self._bg_task:
+            self._objc.send(self._app, "endBackgroundTask:", self._bg_task,
+                            restype=None, argtypes=(ctypes.c_ulong,))
+            self._bg_task = 0
+
+    def _load(self) -> None:
+        objc = ObjC()
+        self._app = objc.send(objc.cls("UIApplication"), "sharedApplication")
+        if not self._app:
+            raise MediaError("UIApplication not available")
+        self._session = objc.send(objc.cls("AVAudioSession"), "sharedInstance")
+        self._objc = objc
+        # 다른 앱의 소리를 끊지 않게 한다. 백그라운드에서 재생을 다시 시작할 때도 필요하다.
+        self._set_mixing(self.MIX_WITH_OTHERS)
+
+    def _play(self) -> None:
+        pool = self._objc.lib.objc_autoreleasePoolPush()
+        try:
+            if self._player and self._start_player():
+                return
+            # 첫 재생이거나 전화 등으로 세션이 끊긴 경우
+            self._activate_session()
+            if not self._player:
+                self._open_player()
+            if not self._start_player():
+                self._release_player()  # 다음 시도 때 플레이어를 새로 만든다
+                raise MediaError("could not start playback")
+        finally:
+            self._objc.lib.objc_autoreleasePoolPop(pool)
+
+    def _start_player(self) -> bool:
+        return self._objc.send(self._player, "play", restype=ctypes.c_bool)
+
+    def _open_player(self) -> None:
+        objc = self._objc
+        ptr = ctypes.c_void_p
+        ns_path = objc.send(objc.cls("NSString"), "stringWithUTF8String:",
+                            os.path.abspath(self.path).encode("utf-8"),
+                            argtypes=(ctypes.c_char_p,))
+        url = objc.send(objc.cls("NSURL"), "fileURLWithPath:", ns_path, argtypes=(ptr,))
+        error = ptr()
+        player = objc.send(objc.send(objc.cls("AVAudioPlayer"), "alloc"),
+                           "initWithContentsOfURL:error:", url, ctypes.byref(error),
+                           argtypes=(ptr, ctypes.POINTER(ptr)))
+        if not player:
+            raise MediaError(f"cannot open {self.name}: {objc.error_text(error)}")
+        # 포즈해도 위치가 유지되고, 끝까지 재생되면 처음부터 다시 이어진다.
+        objc.send(player, "setNumberOfLoops:", -1, restype=None, argtypes=(ctypes.c_long,))
+        self._player = player
+
+    def _activate_session(self) -> None:
+        objc = self._objc
+        error = ctypes.c_void_p()
+        if not objc.send(self._session, "setActive:error:", True, ctypes.byref(error),
+                         restype=ctypes.c_bool,
+                         argtypes=(ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p))):
+            raise MediaError(f"audio session: {objc.error_text(error)}")
+
+    def _set_mixing(self, options: int) -> None:
+        ptr = ctypes.c_void_p
+        category = self._objc.send(self._session, "category")
+        self._objc.send(self._session, "setCategory:withOptions:error:", category, options, None,
+                        restype=ctypes.c_bool, argtypes=(ptr, ctypes.c_ulong, ctypes.POINTER(ptr)))
+
+    def _release_player(self) -> None:
+        if self._player:
+            self._objc.send(self._player, "stop", restype=None)
+            self._objc.send(self._player, "release", restype=None)
+            self._player = None
 
 
 def enable_tcp_keepalive(writer: asyncio.StreamWriter) -> None:
@@ -280,9 +506,11 @@ class DashboardUI:
         stats: Stats,
         stop_event: asyncio.Event,
         loop: asyncio.AbstractEventLoop,
+        keepalive: KeepAlivePlayer,
     ):
         self.config = config
         self.stats = stats
+        self.keepalive = keepalive
         self.stop_event = stop_event
         self.loop = loop
         self.enabled = (not config.plain) and sys.stdout.isatty() and sys.stdin.isatty()
@@ -377,7 +605,9 @@ class DashboardUI:
             f"UDP:{self.stats.udp_active}/{self.stats.udp_total} "
             f"ERR:{self.stats.errors}"
         )
-        sep = "-" * min(cols, 72)
+        keep = self.keepalive
+        keep_label = f"-- Keep-alive: {keep.state}, suspended: {keep.suspended} "
+        sep = keep_label.ljust(min(cols, 72), "-")
 
         buf = ["\x1b[H"]
         for line in (header1, header2, sep):
@@ -436,6 +666,7 @@ class Socks5Server:
     def __init__(self, config: Socks5Config):
         self.config = config
         self.stats = Stats(max_logs=config.lines, plain=config.plain)
+        self.keepalive = KeepAlivePlayer(config, self.stats)
         self.stop_event = asyncio.Event()
         self.active_tasks: set[asyncio.Task] = set()
         self.active_writers: set[asyncio.StreamWriter] = set()
@@ -816,19 +1047,22 @@ class Socks5Server:
         loop = asyncio.get_running_loop()
         await self._open_listener()
         loop.set_exception_handler(self._on_loop_exception)
-        ui = DashboardUI(self.config, self.stats, self.stop_event, loop)
+        ui = DashboardUI(self.config, self.stats, self.stop_event, loop, self.keepalive)
         ui.setup()
         self.stats.log("SYS", f"Listening on {self.config.host}:{self.config.port}")
 
         ui_task = asyncio.create_task(ui.run())
         watch_task = asyncio.create_task(self._watch_listener())
+        keepalive_task = asyncio.create_task(self.keepalive.run())
 
         try:
             await self.stop_event.wait()
         finally:
             # 1) 리슨 소켓 감시와 새 연결 수락 중단
             watch_task.cancel()
-            await asyncio.gather(watch_task, return_exceptions=True)
+            keepalive_task.cancel()
+            await asyncio.gather(watch_task, keepalive_task, return_exceptions=True)
+            self.keepalive.close()
             server = self._server
             server.close()
 
@@ -881,7 +1115,13 @@ def parse_args() -> Socks5Config:
     parser.add_argument("--lines", type=int, default=10, help="Dashboard log line count (default: 10)")
     parser.add_argument("--screensaver", type=int, default=60, help="OLED screensaver idle sec (0=off)")
     parser.add_argument("--plain", action="store_true", help="Disable ANSI dashboard and use plain logs")
+    parser.add_argument("--media", default=DEFAULT_MEDIA, help="Keep-alive audio file (default: silence.m4a)")
+    parser.add_argument("--play-sec", type=float, default=5.0, help="Keep-alive play time (sec, default: 5)")
+    parser.add_argument("--pause-sec", type=float, default=5.0, help="Keep-alive pause time (sec, 0=always play)")
+    parser.add_argument("--no-keepalive", action="store_true", help="Disable the background keep-alive audio")
     args = parser.parse_args()
+    if args.play_sec < 1 or args.pause_sec < 0:
+        parser.error("--play-sec must be at least 1 and --pause-sec must not be negative")
     return Socks5Config(
         host=args.host,
         port=args.port,
@@ -891,6 +1131,9 @@ def parse_args() -> Socks5Config:
         lines=args.lines,
         screensaver=args.screensaver,
         plain=args.plain,
+        media="" if args.no_keepalive else args.media,
+        play_sec=args.play_sec,
+        pause_sec=args.pause_sec,
     )
 
 
