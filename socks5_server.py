@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
-"""Lightweight, zero-dependency asyncio SOCKS5 proxy server (RFC 1928 / RFC 1929).
-
-Supports:
-- TCP CONNECT & UDP ASSOCIATE (IPv4, IPv6, and domain names)
-- Optional username/password authentication (RFC 1929)
-- Compact fixed-height terminal dashboard (latest 10 log lines, no endless scroll)
-- Live traffic counters (In=MB / Out=MB) across TCP and UDP
-- OLED screensaver mode: after idle timeout (default 60s), blanks screen and blinks
-  a dim '*' at random positions; tap/click or press any key (or Enter) to return
-  to the live dashboard with all accumulated logs & traffic intact.
-- Safe for embedded Python runtimes (iOS a-Shell / a-Shell mini):
-  never blocks the asyncio event loop on stdin.
+"""
+Lightweight SOCKS5 server (RFC 1928 / RFC 1929) for iOS a-Shell / a-Shell mini.
+- Standard library only (asyncio)
+- TCP CONNECT (CMD=1) & UDP ASSOCIATE (CMD=3)
+- Optional username/password auth, --ipv4-only, TCP keepalive, half-close
+- 10-line fixed ANSI dashboard (alternate screen buffer) & OLED screensaver
+- Safe forced shutdown (no hang on active clients, no pending task warnings)
 """
 
 from __future__ import annotations
@@ -18,844 +13,813 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+import os
 import random
+import select
 import shutil
+import signal
 import socket
 import struct
 import sys
 import threading
 import time
-from typing import Deque, Optional, Tuple
+from typing import Optional
 
 try:
     import termios
-except ImportError:  # Windows
-    termios = None  # type: ignore[assignment]
+except ImportError:
+    termios = None  # Windows 등 비-POSIX 환경 대응
 
-SOCKS_VERSION = 5
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9876
-DEFAULT_LOG_LINES = 10
-DEFAULT_SCREENSAVER_SEC = 60
 
-# Auth methods (RFC 1928)
-AUTH_NONE = 0x00
-AUTH_USERPASS = 0x02
+SOCKS_VERSION = 5
+AUTH_NO_AUTH = 0x00
+AUTH_USER_PASS = 0x02
 AUTH_NO_ACCEPTABLE = 0xFF
 
-# Commands
 CMD_CONNECT = 0x01
 CMD_UDP_ASSOCIATE = 0x03
 
-# Address types
 ATYP_IPV4 = 0x01
 ATYP_DOMAIN = 0x03
 ATYP_IPV6 = 0x04
 
-# Reply codes
 REP_SUCCEEDED = 0x00
 REP_GENERAL_FAILURE = 0x01
+REP_HOST_UNREACHABLE = 0x04
 REP_CONNECTION_REFUSED = 0x05
-REP_COMMAND_NOT_SUPPORTED = 0x07
-REP_ADDRESS_TYPE_NOT_SUPPORTED = 0x08
-
-
-class Socks5Config:
-    def __init__(
-        self,
-        host: str = DEFAULT_HOST,
-        port: int = DEFAULT_PORT,
-        username: Optional[str] = None,
-        password: Optional[str] = None,
-        timeout: float = 10.0,
-        ipv4_only: bool = False,
-        buffer_size: int = 65536,
-        log_lines: int = DEFAULT_LOG_LINES,
-        plain_log: bool = False,
-        screensaver_sec: int = DEFAULT_SCREENSAVER_SEC,
-    ) -> None:
-        self.host = host
-        self.port = port
-        self.username = username
-        self.password = password
-        self.timeout = timeout
-        self.ipv4_only = ipv4_only
-        self.buffer_size = buffer_size
-        self.log_lines = max(1, log_lines)
-        self.plain_log = plain_log
-        self.screensaver_sec = max(0, screensaver_sec)
-
-    @property
-    def auth_required(self) -> bool:
-        return self.username is not None and self.password is not None
+REP_CMD_NOT_SUPPORTED = 0x07
+REP_ATYP_NOT_SUPPORTED = 0x08
 
 
 @dataclass
-class ServerStats:
-    max_events: int = DEFAULT_LOG_LINES
-    start_time: float = field(default_factory=time.monotonic)
-    bytes_in: int = 0   # Client -> Remote (upload)
-    bytes_out: int = 0  # Remote -> Client (download)
-    active_tcp: int = 0
-    active_udp: int = 0
-    total_tcp: int = 0
-    total_udp: int = 0
-    errors: int = 0
-    events: Deque[str] = field(init=False)
+class Socks5Config:
+    host: str = DEFAULT_HOST
+    port: int = DEFAULT_PORT
+    username: Optional[str] = None
+    password: Optional[str] = None
+    ipv4_only: bool = False
+    connect_timeout: float = 10.0
+    lines: int = 10
+    screensaver: int = 60
+    plain: bool = False
 
-    def __post_init__(self) -> None:
-        self.events = deque(maxlen=self.max_events)
 
-    def add_event(self, message: str, plain_log: bool = False) -> None:
+class Stats:
+    def __init__(self, max_logs: int = 10, plain: bool = False):
+        self.in_bytes = 0
+        self.out_bytes = 0
+        self.tcp_active = 0
+        self.tcp_total = 0
+        self.udp_active = 0
+        self.udp_total = 0
+        self.errors = 0
+        self.plain = plain
+        self.logs: deque[str] = deque(maxlen=max(1, max_logs))
+        self.start_time = time.monotonic()
+
+    def log(self, tag: str, message: str) -> None:
         ts = time.strftime("%H:%M:%S")
-        line = f"{ts} {message}"
-        self.events.append(line)
-        if plain_log:
+        line = f"{ts} [{tag}] {message}"
+        if self.plain:
             print(line, flush=True)
+        else:
+            self.logs.append(line)
 
-    @property
-    def in_mb(self) -> float:
-        return self.bytes_in / (1024 * 1024)
+    @staticmethod
+    def _fmt_mb(num_bytes: int) -> str:
+        return f"{num_bytes / (1024 * 1024):.2f} MB"
 
-    @property
-    def out_mb(self) -> float:
-        return self.bytes_out / (1024 * 1024)
-
-    @property
-    def uptime_str(self) -> str:
-        elapsed = int(time.monotonic() - self.start_time)
-        h, rem = divmod(elapsed, 3600)
-        m, s = divmod(rem, 60)
-        return f"{h:02d}:{m:02d}:{s:02d}"
+    def traffic_str(self) -> str:
+        return f"In={self._fmt_mb(self.in_bytes)}  Out={self._fmt_mb(self.out_bytes)}"
 
 
-def _encode_addr(host: str, port: int) -> bytes:
-    """Encode IPv4, IPv6, or domain name into SOCKS5 ATYP + ADDR + PORT bytes."""
-    try:
-        packed_ip = socket.inet_pton(socket.AF_INET, host)
-        return struct.pack("!B", ATYP_IPV4) + packed_ip + struct.pack("!H", port)
-    except OSError:
-        pass
-    try:
-        packed_ip = socket.inet_pton(socket.AF_INET6, host)
-        return struct.pack("!B", ATYP_IPV6) + packed_ip + struct.pack("!H", port)
-    except OSError:
-        pass
-    encoded = host.encode("utf-8")
-    return struct.pack("!BB", ATYP_DOMAIN, len(encoded)) + encoded + struct.pack("!H", port)
-
-
-def _reply_packet(rep: int, bind_host: str = "0.0.0.0", bind_port: int = 0) -> bytes:
-    """Build a SOCKS5 reply packet."""
-    try:
-        addr_bytes = _encode_addr(bind_host, bind_port)
-    except Exception:
-        addr_bytes = struct.pack("!B", ATYP_IPV4) + b"\x00" * 6
-    return struct.pack("!BBB", SOCKS_VERSION, rep, 0x00) + addr_bytes
-
-
-def _parse_udp_packet(data: bytes) -> Optional[Tuple[int, str, int, bytes]]:
-    """Parse a SOCKS5 UDP request datagram -> (atyp, host, port, payload)."""
-    if len(data) < 7:
-        return None
-    rsv1, rsv2, frag, atyp = struct.unpack("!BBBB", data[:4])
-    if rsv1 != 0 or rsv2 != 0 or frag != 0:
-        return None
-
-    idx = 4
-    if atyp == ATYP_IPV4:
-        if len(data) < idx + 6:
-            return None
-        host = socket.inet_ntop(socket.AF_INET, data[idx : idx + 4])
-        idx += 4
-    elif atyp == ATYP_DOMAIN:
-        length = data[idx]
-        idx += 1
-        if len(data) < idx + length + 2:
-            return None
-        host = data[idx : idx + length].decode("utf-8", errors="strict")
-        idx += length
-    elif atyp == ATYP_IPV6:
-        if len(data) < idx + 18:
-            return None
-        host = socket.inet_ntop(socket.AF_INET6, data[idx : idx + 16])
-        idx += 16
-    else:
-        return None
-
-    (port,) = struct.unpack("!H", data[idx : idx + 2])
-    payload = data[idx + 2 :]
-    return atyp, host, port, payload
-
-
-def _build_udp_packet(host: str, port: int, payload: bytes) -> bytes:
-    """Wrap a remote UDP payload with the SOCKS5 UDP header."""
-    return b"\x00\x00\x00" + _encode_addr(host, port) + payload
-
-
-def _enable_keepalive(writer: asyncio.StreamWriter) -> None:
-    """Enable OS-level TCP keepalive on the underlying socket if supported."""
+def enable_tcp_keepalive(writer: asyncio.StreamWriter) -> None:
     sock = writer.get_extra_info("socket")
     if sock is None:
         return
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+        elif hasattr(socket, "TCP_KEEPALIVE"):  # macOS / iOS
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 30)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
     except OSError:
         pass
 
 
-async def _safe_close(writer: Optional[asyncio.StreamWriter]) -> None:
-    if writer is None:
-        return
+def pack_socks_address(host: str, port: int) -> bytes:
     try:
-        if not writer.is_closing():
-            writer.close()
-        await writer.wait_closed()
-    except Exception:
+        packed = socket.inet_pton(socket.AF_INET, host)
+        return bytes([ATYP_IPV4]) + packed + struct.pack("!H", port)
+    except OSError:
         pass
-
-
-async def _pipe(
-    reader: asyncio.StreamReader,
-    writer: asyncio.StreamWriter,
-    buffer_size: int,
-    stats: ServerStats,
-    is_inbound: bool,
-) -> None:
-    """Relay bytes one way, updating traffic stats and propagating EOF cleanly."""
     try:
-        while data := await reader.read(buffer_size):
-            if is_inbound:
-                stats.bytes_in += len(data)
-            else:
-                stats.bytes_out += len(data)
-            writer.write(data)
-            await writer.drain()
-        if writer.can_write_eof() and not writer.is_closing():
-            writer.write_eof()
-            await writer.drain()
-    except (ConnectionResetError, BrokenPipeError, OSError, asyncio.CancelledError):
-        pass
+        packed = socket.inet_pton(socket.AF_INET6, host)
+        return bytes([ATYP_IPV6]) + packed + struct.pack("!H", port)
+    except OSError:
+        host_bytes = host.encode("utf-8")[:255]
+        return bytes([ATYP_DOMAIN, len(host_bytes)]) + host_bytes + struct.pack("!H", port)
 
 
-async def _negotiate_auth(
-    reader: asyncio.StreamReader,
-    writer: asyncio.StreamWriter,
-    config: Socks5Config,
-    stats: ServerStats,
-    peer: str,
-) -> bool:
-    ver, nmethods = await reader.readexactly(2)
-    if ver != SOCKS_VERSION:
-        return False
-
-    methods = await reader.readexactly(nmethods)
-
-    if config.auth_required:
-        if AUTH_USERPASS not in methods:
-            writer.write(bytes((SOCKS_VERSION, AUTH_NO_ACCEPTABLE)))
-            await writer.drain()
-            stats.errors += 1
-            stats.add_event(f"[AUTH] {peer} no user/pass method", config.plain_log)
-            return False
-
-        writer.write(bytes((SOCKS_VERSION, AUTH_USERPASS)))
-        await writer.drain()
-
-        auth_ver, ulen = await reader.readexactly(2)
-        if auth_ver != 0x01:
-            return False
-        uname = (await reader.readexactly(ulen)).decode("utf-8", errors="replace")
-        (plen,) = await reader.readexactly(1)
-        passwd = (await reader.readexactly(plen)).decode("utf-8", errors="replace")
-
-        if uname == config.username and passwd == config.password:
-            writer.write(b"\x01\x00")
-            await writer.drain()
-            return True
-
-        writer.write(b"\x01\x01")
-        await writer.drain()
-        stats.errors += 1
-        stats.add_event(f"[AUTH] {peer} failed (user={uname})", config.plain_log)
-        return False
-
-    if AUTH_NONE not in methods:
-        writer.write(bytes((SOCKS_VERSION, AUTH_NO_ACCEPTABLE)))
-        await writer.drain()
-        return False
-
-    writer.write(bytes((SOCKS_VERSION, AUTH_NONE)))
-    await writer.drain()
-    return True
+def build_reply(rep: int, bind_host: str = "0.0.0.0", bind_port: int = 0) -> bytes:
+    return bytes([SOCKS_VERSION, rep, 0x00]) + pack_socks_address(bind_host, bind_port)
 
 
-async def _read_target(reader: asyncio.StreamReader) -> tuple[int, str, int]:
-    ver, cmd, _, atyp = await reader.readexactly(4)
-    if ver != SOCKS_VERSION:
-        raise ValueError(f"Invalid SOCKS version in request: {ver}")
-
+def parse_udp_packet(data: bytes) -> Optional[tuple[str, int, bytes]]:
+    if len(data) < 4:
+        return None
+    frag = data[2]
+    if frag != 0:
+        return None
+    atyp = data[3]
+    offset = 4
     if atyp == ATYP_IPV4:
-        host = socket.inet_ntop(socket.AF_INET, await reader.readexactly(4))
+        if len(data) < offset + 6:
+            return None
+        host = socket.inet_ntop(socket.AF_INET, data[offset : offset + 4])
+        offset += 4
     elif atyp == ATYP_DOMAIN:
-        (length,) = await reader.readexactly(1)
-        host = (await reader.readexactly(length)).decode("utf-8", errors="strict")
+        if len(data) < offset + 1:
+            return None
+        dlen = data[offset]
+        offset += 1
+        if len(data) < offset + dlen + 2:
+            return None
+        host = data[offset : offset + dlen].decode("utf-8", errors="replace")
+        offset += dlen
     elif atyp == ATYP_IPV6:
-        host = socket.inet_ntop(socket.AF_INET6, await reader.readexactly(16))
+        if len(data) < offset + 18:
+            return None
+        host = socket.inet_ntop(socket.AF_INET6, data[offset : offset + 16])
+        offset += 16
     else:
-        raise NotImplementedError(f"Unsupported ATYP: {atyp}")
-
-    (port,) = struct.unpack("!H", await reader.readexactly(2))
-    return cmd, host, port
-
-
-class _UpstreamUDPProtocol(asyncio.DatagramProtocol):
-    """Receives datagrams from remote targets and forwards them back to the client."""
-
-    def __init__(self, relay: "_ClientUDPRelay") -> None:
-        self.relay = relay
-        self.transport: Optional[asyncio.DatagramTransport] = None
-
-    def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        self.transport = transport  # type: ignore[assignment]
-
-    def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
-        self.relay.send_to_client(data, addr)
+        return None
+    (port,) = struct.unpack("!H", data[offset : offset + 2])
+    payload = data[offset + 2 :]
+    return host, port, payload
 
 
-class _ClientUDPRelay(asyncio.DatagramProtocol):
-    """Handles SOCKS5 UDP ASSOCIATE packets from a single client."""
+class _UDPRemoteProtocol(asyncio.DatagramProtocol):
+    def __init__(self, session: "UDPRelaySession"):
+        self.session = session
 
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.session.on_remote_datagram(data, addr)
+
+    def error_received(self, exc: Exception) -> None:
+        pass
+
+
+class _UDPClientProtocol(asyncio.DatagramProtocol):
+    def __init__(self, session: "UDPRelaySession"):
+        self.session = session
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.session.on_client_datagram(data, addr)
+
+    def error_received(self, exc: Exception) -> None:
+        pass
+
+
+class UDPRelaySession:
     def __init__(
         self,
         loop: asyncio.AbstractEventLoop,
+        stats: Stats,
+        ipv4_only: bool,
         allowed_client_ip: str,
-        config: Socks5Config,
-        stats: ServerStats,
-    ) -> None:
+        active_tasks: set[asyncio.Task],
+    ):
         self.loop = loop
-        self.allowed_client_ip = allowed_client_ip
-        self.config = config
         self.stats = stats
+        self.ipv4_only = ipv4_only
+        self.allowed_client_ip = allowed_client_ip
+        self.active_tasks = active_tasks
         self.client_transport: Optional[asyncio.DatagramTransport] = None
-        self.client_addr: Optional[Tuple[str, int]] = None
-        self.upstream_v4: Optional[asyncio.DatagramTransport] = None
-        self.upstream_v6: Optional[asyncio.DatagramTransport] = None
-        self._dns_cache: dict[str, Tuple[str, int, float]] = {}
+        self.remote_transport: Optional[asyncio.DatagramTransport] = None
+        self.client_addr: Optional[tuple[str, int]] = None
         self._closed = False
 
-    def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        self.client_transport = transport  # type: ignore[assignment]
-
-    def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
-        if self._closed:
+    def on_client_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        if self._closed or self.remote_transport is None:
             return
         if self.allowed_client_ip and addr[0] != self.allowed_client_ip:
             return
         self.client_addr = addr
-
-        parsed = _parse_udp_packet(data)
+        parsed = parse_udp_packet(data)
         if parsed is None:
             return
-        atyp, host, port, payload = parsed
-        self.stats.bytes_in += len(payload)
+        dst_host, dst_port, payload = parsed
+        self.stats.out_bytes += len(payload)
 
-        if atyp == ATYP_DOMAIN:
-            self.loop.create_task(self._resolve_and_send(host, port, payload))
-        else:
-            family = socket.AF_INET6 if atyp == ATYP_IPV6 else socket.AF_INET
-            self._send_upstream(host, port, payload, family)
-
-    async def _resolve_and_send(self, host: str, port: int, payload: bytes) -> None:
-        now = time.monotonic()
-        cached = self._dns_cache.get(host)
-        if cached and cached[2] > now:
-            ip, family, _ = cached
-            self._send_upstream(ip, port, payload, family)
-            return
-
-        family_req = socket.AF_INET if self.config.ipv4_only else socket.AF_UNSPEC
+        # IP 주소면 바로 전송, 도메인이면 비동기 해석 후 전송
         try:
-            infos = await asyncio.wait_for(
-                self.loop.getaddrinfo(host, port, family=family_req, type=socket.SOCK_DGRAM),
-                timeout=self.config.timeout,
-            )
-            if not infos or self._closed:
-                return
-            fam, _, _, _, sockaddr = infos[0]
-            ip = sockaddr[0]
-            self._dns_cache[host] = (ip, fam, now + 60.0)
-            self._send_upstream(ip, port, payload, fam)
-        except Exception:
-            self.stats.errors += 1
-
-    def _send_upstream(self, ip: str, port: int, payload: bytes, family: int) -> None:
-        if self._closed:
+            socket.inet_pton(socket.AF_INET, dst_host)
+            self.remote_transport.sendto(payload, (dst_host, dst_port))
             return
-        if family == socket.AF_INET6:
-            if self.upstream_v6 is not None:
-                try:
-                    self.upstream_v6.sendto(payload, (ip, port))
-                except OSError:
-                    pass
-            else:
-                self.loop.create_task(self._ensure_v6_and_send(ip, port, payload))
-        else:
-            if self.upstream_v4 is not None:
-                try:
-                    self.upstream_v4.sendto(payload, (ip, port))
-                except OSError:
-                    pass
-
-    async def _ensure_v6_and_send(self, ip: str, port: int, payload: bytes) -> None:
-        if self._closed or self.config.ipv4_only:
-            return
-        if self.upstream_v6 is None:
+        except OSError:
+            pass
+        if not self.ipv4_only:
             try:
-                transport, _ = await self.loop.create_datagram_endpoint(
-                    lambda: _UpstreamUDPProtocol(self),
-                    family=socket.AF_INET6,
-                )
-                self.upstream_v6 = transport
-            except OSError:
+                socket.inet_pton(socket.AF_INET6, dst_host)
+                self.remote_transport.sendto(payload, (dst_host, dst_port))
                 return
-        if not self._closed and self.upstream_v6 is not None:
-            try:
-                self.upstream_v6.sendto(payload, (ip, port))
             except OSError:
                 pass
 
-    def send_to_client(self, payload: bytes, remote_addr: Tuple[str, int]) -> None:
+        task = self.loop.create_task(self._resolve_and_send(dst_host, dst_port, payload))
+        self.active_tasks.add(task)
+        task.add_done_callback(self.active_tasks.discard)
+
+    async def _resolve_and_send(self, host: str, port: int, payload: bytes) -> None:
+        if self._closed or self.remote_transport is None:
+            return
+        try:
+            family = socket.AF_INET if self.ipv4_only else socket.AF_UNSPEC
+            infos = await self.loop.getaddrinfo(host, port, family=family, type=socket.SOCK_DGRAM)
+            if infos and not self._closed and self.remote_transport is not None:
+                target = infos[0][4][:2]
+                self.remote_transport.sendto(payload, target)
+        except Exception:
+            pass
+
+    def on_remote_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
         if self._closed or self.client_transport is None or self.client_addr is None:
             return
-        self.stats.bytes_out += len(payload)
-        packet = _build_udp_packet(remote_addr[0], remote_addr[1], payload)
+        self.stats.in_bytes += len(data)
+        header = b"\x00\x00\x00" + pack_socks_address(addr[0], addr[1])
         try:
-            self.client_transport.sendto(packet, self.client_addr)
+            self.client_transport.sendto(header + data, self.client_addr)
         except OSError:
             pass
 
     def close(self) -> None:
         self._closed = True
-        for transport in (self.client_transport, self.upstream_v4, self.upstream_v6):
-            if transport is not None:
+        for tr in (self.client_transport, self.remote_transport):
+            if tr is not None:
                 try:
-                    transport.close()
+                    tr.close()
                 except Exception:
                     pass
+        self.client_transport = None
+        self.remote_transport = None
 
 
-async def _handle_udp_associate(
-    c_reader: asyncio.StreamReader,
-    c_writer: asyncio.StreamWriter,
-    config: Socks5Config,
-    stats: ServerStats,
-    peer_ip: str,
-) -> None:
-    loop = asyncio.get_running_loop()
-    local_sock = c_writer.get_extra_info("sockname")
-    bind_ip = local_sock[0] if local_sock else "0.0.0.0"
-    bind_family = socket.AF_INET6 if ":" in bind_ip else socket.AF_INET
-
-    relay = _ClientUDPRelay(loop, peer_ip, config, stats)
-    try:
-        client_transport, _ = await loop.create_datagram_endpoint(
-            lambda: relay,
-            local_addr=(bind_ip, 0),
-            family=bind_family,
-        )
-        upstream_v4, _ = await loop.create_datagram_endpoint(
-            lambda: _UpstreamUDPProtocol(relay),
-            family=socket.AF_INET,
-        )
-        relay.upstream_v4 = upstream_v4
-    except OSError as exc:
-        stats.errors += 1
-        stats.add_event(f"[ERR] UDP bind failed: {exc}", config.plain_log)
-        c_writer.write(_reply_packet(REP_GENERAL_FAILURE))
-        await c_writer.drain()
-        relay.close()
-        return
-
-    udp_sock = client_transport.get_extra_info("sockname")
-    udp_host, udp_port = udp_sock[0], udp_sock[1]
-
-    c_writer.write(_reply_packet(REP_SUCCEEDED, udp_host, udp_port))
-    await c_writer.drain()
-
-    stats.active_udp += 1
-    stats.total_udp += 1
-    stats.add_event(f"[UDP] {peer_ip} relay :{udp_port}", config.plain_log)
-
-    try:
-        while await c_reader.read(1024):
-            pass
-    except (ConnectionResetError, OSError, asyncio.CancelledError):
-        pass
-    finally:
-        stats.active_udp = max(0, stats.active_udp - 1)
-        relay.close()
-
-
-async def handle_client(
-    c_reader: asyncio.StreamReader,
-    c_writer: asyncio.StreamWriter,
-    config: Socks5Config,
-    stats: ServerStats,
-) -> None:
-    peer_info = c_writer.get_extra_info("peername")
-    peer_ip = peer_info[0] if peer_info else ""
-    peer = f"{peer_info[0]}:{peer_info[1]}" if peer_info else "unknown"
-    r_writer: Optional[asyncio.StreamWriter] = None
-
-    try:
-        _enable_keepalive(c_writer)
-
-        if not await _negotiate_auth(c_reader, c_writer, config, stats, peer):
-            return
-
-        try:
-            cmd, target_host, target_port = await _read_target(c_reader)
-        except NotImplementedError:
-            c_writer.write(_reply_packet(REP_ADDRESS_TYPE_NOT_SUPPORTED))
-            await c_writer.drain()
-            return
-
-        if cmd == CMD_UDP_ASSOCIATE:
-            await _handle_udp_associate(c_reader, c_writer, config, stats, peer_ip)
-            return
-
-        if cmd != CMD_CONNECT:
-            c_writer.write(_reply_packet(REP_COMMAND_NOT_SUPPORTED))
-            await c_writer.drain()
-            return
-
-        family = socket.AF_INET if config.ipv4_only else socket.AF_UNSPEC
-        try:
-            r_reader, r_writer = await asyncio.wait_for(
-                asyncio.open_connection(target_host, target_port, family=family),
-                timeout=config.timeout,
-            )
-            _enable_keepalive(r_writer)
-        except ConnectionRefusedError:
-            stats.errors += 1
-            stats.add_event(f"[ERR] Refused {target_host}:{target_port}", config.plain_log)
-            c_writer.write(_reply_packet(REP_CONNECTION_REFUSED))
-            await c_writer.drain()
-            return
-        except (TimeoutError, asyncio.TimeoutError):
-            stats.errors += 1
-            stats.add_event(f"[ERR] Timeout {target_host}:{target_port}", config.plain_log)
-            c_writer.write(_reply_packet(REP_GENERAL_FAILURE))
-            await c_writer.drain()
-            return
-        except OSError as exc:
-            stats.errors += 1
-            stats.add_event(f"[ERR] {target_host}:{target_port} ({exc.strerror or exc})", config.plain_log)
-            c_writer.write(_reply_packet(REP_GENERAL_FAILURE))
-            await c_writer.drain()
-            return
-
-        sockname = r_writer.get_extra_info("sockname")
-        bind_host, bind_port = (sockname[0], sockname[1]) if sockname else ("0.0.0.0", 0)
-        c_writer.write(_reply_packet(REP_SUCCEEDED, bind_host, bind_port))
-        await c_writer.drain()
-
-        stats.active_tcp += 1
-        stats.total_tcp += 1
-        stats.add_event(f"[TCP] {target_host}:{target_port}", config.plain_log)
-
-        try:
-            await asyncio.gather(
-                _pipe(c_reader, r_writer, config.buffer_size, stats, is_inbound=True),
-                _pipe(r_reader, c_writer, config.buffer_size, stats, is_inbound=False),
-                return_exceptions=True,
-            )
-        finally:
-            stats.active_tcp = max(0, stats.active_tcp - 1)
-
-    except (asyncio.IncompleteReadError, ConnectionResetError, OSError):
-        pass
-    except Exception as exc:
-        stats.errors += 1
-        stats.add_event(f"[ERR] Unexpected: {exc}", config.plain_log)
-    finally:
-        await _safe_close(r_writer)
-        await _safe_close(c_writer)
-
-
-class _TerminalUI:
-    """Fixed-height dashboard + OLED screensaver.
-
-    Uses a daemon thread for stdin reads so the asyncio event loop can NEVER
-    block on a-Shell's virtual terminal fd.
-    """
-
+class DashboardUI:
     def __init__(
         self,
         config: Socks5Config,
-        stats: ServerStats,
-        loop: asyncio.AbstractEventLoop,
+        stats: Stats,
         stop_event: asyncio.Event,
-    ) -> None:
+        loop: asyncio.AbstractEventLoop,
+    ):
         self.config = config
         self.stats = stats
-        self.loop = loop
         self.stop_event = stop_event
-        self.last_interaction = time.monotonic()
-        self.in_screensaver = False
-        self._stop_input = threading.Event()
-        self._orig_termios = None
-        self._stdin_fd: Optional[int] = None
-        self._blink_visible = True
-        self._star_pos: Tuple[int, int] = (2, 2)
-        self._last_star_move = 0.0
-        self._force_redraw = True
-
-    def _request_stop(self) -> None:
-        self._stop_input.set()
-        try:
-            self.loop.call_soon_threadsafe(self.stop_event.set)
-        except RuntimeError:
-            pass
-
-    def _input_worker(self) -> None:
-        """Background daemon thread listening for keypresses, ANSI taps, Ctrl+C, or q."""
-        while not self._stop_input.is_set():
-            try:
-                ch = sys.stdin.read(1)
-            except Exception:
-                return
-            if not ch:
-                return
-            # Handle raw Ctrl+C (0x03) directly (a-Shell sends 0x03 on stdin in non-canonical mode)
-            if ch == "\x03":
-                self._request_stop()
-                return
-            self.last_interaction = time.monotonic()
-            if self.in_screensaver:
-                self.in_screensaver = False
-                self._force_redraw = True
-            elif ch in ("q", "Q"):
-                self._request_stop()
-                return
+        self.loop = loop
+        self.enabled = (not config.plain) and sys.stdout.isatty() and sys.stdin.isatty()
+        self.screensaver_active = False
+        self.last_activity = time.monotonic()
+        self._last_star_time = 0.0
+        self._old_termios = None
+        self._input_stop = threading.Event()
+        self._input_thread: Optional[threading.Thread] = None
 
     def setup(self) -> None:
-        if termios is not None and sys.stdin.isatty():
+        if not self.enabled:
+            return
+        if termios is not None:
             try:
-                self._stdin_fd = sys.stdin.fileno()
-                self._orig_termios = termios.tcgetattr(self._stdin_fd)
-                attrs = termios.tcgetattr(self._stdin_fd)
-                attrs[3] &= ~(termios.ICANON | termios.ECHO)
-                termios.tcsetattr(self._stdin_fd, termios.TCSANOW, attrs)
+                fd = sys.stdin.fileno()
+                self._old_termios = termios.tcgetattr(fd)
+                new = termios.tcgetattr(fd)
+                # 비정규 입력 + 에코 해제 + ISIG 해제(\x03을 직접 수신)
+                new[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
+                new[6][termios.VMIN] = 1
+                new[6][termios.VTIME] = 0
+                termios.tcsetattr(fd, termios.TCSADRAIN, new)
             except Exception:
-                self._stdin_fd = None
+                self._old_termios = None
 
-        if sys.stdin.isatty():
-            t = threading.Thread(target=self._input_worker, daemon=True)
-            t.start()
-
-        sys.stdout.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?1000h\x1b[?1006h")
+        # 대체 화면 버퍼 + 커서 숨김 + 마우스(탭) 이벤트 활성화
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H")
         sys.stdout.flush()
+        self.render_dashboard()
+
+        self._input_thread = threading.Thread(
+            target=self._input_worker, name="stdin-watcher", daemon=True
+        )
+        self._input_thread.start()
 
     def teardown(self) -> None:
-        self._stop_input.set()
-        if self._orig_termios is not None and self._stdin_fd is not None and termios is not None:
+        self._input_stop.set()
+        if not self.enabled:
+            return
+        if termios is not None and self._old_termios is not None:
             try:
-                termios.tcsetattr(self._stdin_fd, termios.TCSANOW, self._orig_termios)
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._old_termios)
             except Exception:
                 pass
-        sys.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l\n")
+            self._old_termios = None
+        # 마우스 해제 + 커서 복원 + 원래 터미널 화면 복귀
+        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
 
-    def _render_dashboard(self) -> None:
-        auth_mode = "user/pass" if self.config.auth_required else "no-auth"
-        ip_mode = "IPv4" if self.config.ipv4_only else "dual"
-        term_cols = max(32, shutil.get_terminal_size(fallback=(48, 20)).columns)
-        width = min(78, term_cols)
+    def _input_worker(self) -> None:
+        fd = sys.stdin.fileno()
+        while not self._input_stop.is_set():
+            try:
+                rlist, _, _ = select.select([fd], [], [], 0.2)
+                if not rlist:
+                    continue
+                data = os.read(fd, 64)
+                if not data:
+                    continue
+                self.loop.call_soon_threadsafe(self._handle_input_bytes, data)
+            except Exception:
+                break
 
-        lines = [
-            f"SOCKS5 {self.config.host}:{self.config.port} | {auth_mode} | {ip_mode} | up {self.stats.uptime_str} | q:quit",
-            f"In={self.stats.in_mb:.2f} MB  Out={self.stats.out_mb:.2f} MB | TCP:{self.stats.active_tcp}({self.stats.total_tcp}) UDP:{self.stats.active_udp}({self.stats.total_udp}) ERR:{self.stats.errors}",
-            "-" * min(72, width),
-        ]
-        recent = list(self.stats.events)
-        for i in range(self.config.log_lines):
-            lines.append(recent[i][:width] if i < len(recent) else "")
+    def _handle_input_bytes(self, data: bytes) -> None:
+        # Ctrl+C (\x03)는 스크린세이버 여부와 무관하게 즉시 종료
+        if b"\x03" in data:
+            self.stop_event.set()
+            return
 
-        frame = "\x1b[H" + "\n".join(f"{line[:width]}\x1b[K" for line in lines) + "\x1b[J"
-        sys.stdout.write(frame)
+        self.last_activity = time.monotonic()
+
+        # 스크린세이버 중이면 첫 입력/탭으로 대시보드 복귀
+        if self.screensaver_active:
+            self.screensaver_active = False
+            self.render_dashboard()
+            return
+
+        # 대시보드 상태에서 q/Q 입력 시 정상 종료
+        if b"q" in data or b"Q" in data:
+            self.stop_event.set()
+
+    def render_dashboard(self) -> None:
+        if not self.enabled or self.screensaver_active:
+            return
+        cols = max(30, shutil.get_terminal_size(fallback=(60, 20)).columns)
+        auth_label = "AUTH" if self.config.username else "NO-AUTH"
+        ip_label = "IPv4" if self.config.ipv4_only else "IPv4/6"
+        header1 = f"SOCKS5 {self.config.host}:{self.config.port} [{auth_label}|{ip_label}] (q: quit)"
+        header2 = (
+            f"Traffic: {self.stats.traffic_str()} | "
+            f"TCP:{self.stats.tcp_active}/{self.stats.tcp_total} "
+            f"UDP:{self.stats.udp_active}/{self.stats.udp_total} "
+            f"ERR:{self.stats.errors}"
+        )
+        sep = "-" * min(cols, 72)
+
+        buf = ["\x1b[H"]
+        for line in (header1, header2, sep):
+            buf.append(f"{line[:cols]}\x1b[K\n")
+
+        logs = list(self.stats.logs)
+        for i in range(self.config.lines):
+            text = logs[i][:cols] if i < len(logs) else ""
+            buf.append(f"{text}\x1b[K\n")
+        buf.append("\x1b[J")
+        sys.stdout.write("".join(buf))
         sys.stdout.flush()
 
-    def _render_screensaver(self) -> None:
-        now = time.monotonic()
+    def render_screensaver(self) -> None:
+        if not self.enabled:
+            return
         size = shutil.get_terminal_size(fallback=(40, 20))
-        max_row = max(2, size.lines - 1)
-        max_col = max(2, size.columns - 1)
-
-        if now - self._last_star_move >= 2.0:
-            self._star_pos = (random.randint(1, max_row), random.randint(1, max_col))
-            self._last_star_move = now
-            self._blink_visible = True
-        else:
-            self._blink_visible = not self._blink_visible
-
-        row, col = self._star_pos
-        if self._blink_visible:
-            frame = f"\x1b[2J\x1b[{row};{col}H\x1b[90m*\x1b[0m"
-        else:
-            frame = "\x1b[2J\x1b[H"
-        sys.stdout.write(frame)
+        row = random.randint(2, max(2, size.lines - 1))
+        col = random.randint(2, max(2, size.columns - 1))
+        # 화면 비우고 어두운 회색(*) 1개만 랜덤 위치에 출력
+        sys.stdout.write(f"\x1b[2J\x1b[{row};{col}H\x1b[90m*\x1b[0m")
         sys.stdout.flush()
 
     async def run(self) -> None:
-        self.setup()
-        last_render = 0.0
+        if not self.enabled:
+            return
         try:
-            # Always draw dashboard immediately on startup
-            self._render_dashboard()
-            last_render = time.monotonic()
-            self._force_redraw = False
-
-            while True:
+            while not self.stop_event.is_set():
                 now = time.monotonic()
                 if (
-                    self.config.screensaver_sec > 0
-                    and not self.in_screensaver
-                    and (now - self.last_interaction) >= self.config.screensaver_sec
+                    self.config.screensaver > 0
+                    and not self.screensaver_active
+                    and (now - self.last_activity) >= self.config.screensaver
                 ):
-                    self.in_screensaver = True
-                    self._last_star_move = 0.0
-                    self._force_redraw = True
+                    self.screensaver_active = True
+                    self._last_star_time = 0.0
 
-                interval = 1.0 if self.in_screensaver else 0.5
-                if self._force_redraw or (now - last_render) >= interval:
-                    if self.in_screensaver:
-                        self._render_screensaver()
-                    else:
-                        self._render_dashboard()
-                    last_render = now
-                    self._force_redraw = False
+                if self.screensaver_active:
+                    if now - self._last_star_time >= 2.0:
+                        self.render_screensaver()
+                        self._last_star_time = now
+                else:
+                    self.render_dashboard()
 
-                await asyncio.sleep(0.2)
+                try:
+                    await asyncio.wait_for(self.stop_event.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
         except asyncio.CancelledError:
             pass
         except Exception as exc:
-            sys.stdout.write(f"\n[UI ERR] {exc}\n")
-            sys.stdout.flush()
+            self.stats.log("UI ERR", f"{type(exc).__name__}: {exc}")
+
+
+class Socks5Server:
+    def __init__(self, config: Socks5Config):
+        self.config = config
+        self.stats = Stats(max_logs=config.lines, plain=config.plain)
+        self.stop_event = asyncio.Event()
+        self.active_tasks: set[asyncio.Task] = set()
+        self.active_writers: set[asyncio.StreamWriter] = set()
+        self.active_udp_sessions: set[UDPRelaySession] = set()
+
+    def _client_connected_cb(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self.active_writers.add(writer)
+        task = asyncio.create_task(self.handle_client(reader, writer))
+        self.active_tasks.add(task)
+
+        def _cleanup(t: asyncio.Task) -> None:
+            self.active_tasks.discard(t)
+            self.active_writers.discard(writer)
+
+        task.add_done_callback(_cleanup)
+
+    async def _pipe(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        is_outbound: bool,
+    ) -> None:
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                if is_outbound:
+                    self.stats.out_bytes += len(data)
+                else:
+                    self.stats.in_bytes += len(data)
+                writer.write(data)
+                await writer.drain()
+            if writer.can_write_eof():
+                try:
+                    writer.write_eof()
+                except Exception:
+                    pass
+        except (ConnectionResetError, BrokenPipeError, OSError, asyncio.CancelledError):
+            pass
+
+    async def _authenticate(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer_ip: str
+    ) -> bool:
+        ver, nmethods = await reader.readexactly(2)
+        if ver != SOCKS_VERSION:
+            return False
+        methods = await reader.readexactly(nmethods)
+
+        require_auth = self.config.username is not None
+        if require_auth:
+            if AUTH_USER_PASS not in methods:
+                writer.write(bytes([SOCKS_VERSION, AUTH_NO_ACCEPTABLE]))
+                await writer.drain()
+                self.stats.errors += 1
+                self.stats.log("AUTH", f"{peer_ip} no user/pass method")
+                return False
+            writer.write(bytes([SOCKS_VERSION, AUTH_USER_PASS]))
+            await writer.drain()
+
+            sub_ver, ulen = await reader.readexactly(2)
+            uname = (await reader.readexactly(ulen)).decode("utf-8", errors="replace")
+            plen = (await reader.readexactly(1))[0]
+            passwd = (await reader.readexactly(plen)).decode("utf-8", errors="replace")
+
+            if sub_ver == 1 and uname == self.config.username and passwd == (self.config.password or ""):
+                writer.write(b"\x01\x00")
+                await writer.drain()
+                return True
+            writer.write(b"\x01\x01")
+            await writer.drain()
+            self.stats.errors += 1
+            self.stats.log("AUTH", f"{peer_ip} failed ({uname})")
+            return False
+
+        if AUTH_NO_AUTH not in methods:
+            writer.write(bytes([SOCKS_VERSION, AUTH_NO_ACCEPTABLE]))
+            await writer.drain()
+            return False
+        writer.write(bytes([SOCKS_VERSION, AUTH_NO_AUTH]))
+        await writer.drain()
+        return True
+
+    async def _read_address(self, reader: asyncio.StreamReader, atyp: int) -> Optional[tuple[str, int]]:
+        if atyp == ATYP_IPV4:
+            addr = socket.inet_ntop(socket.AF_INET, await reader.readexactly(4))
+        elif atyp == ATYP_DOMAIN:
+            dlen = (await reader.readexactly(1))[0]
+            addr = (await reader.readexactly(dlen)).decode("utf-8", errors="replace")
+        elif atyp == ATYP_IPV6:
+            addr = socket.inet_ntop(socket.AF_INET6, await reader.readexactly(16))
+        else:
+            return None
+        (port,) = struct.unpack("!H", await reader.readexactly(2))
+        return addr, port
+
+    async def _handle_tcp_connect(
+        self,
+        c_reader: asyncio.StreamReader,
+        c_writer: asyncio.StreamWriter,
+        dst_addr: str,
+        dst_port: int,
+    ) -> None:
+        r_writer: Optional[asyncio.StreamWriter] = None
+        family = socket.AF_INET if self.config.ipv4_only else 0
+        try:
+            r_reader, r_writer = await asyncio.wait_for(
+                asyncio.open_connection(dst_addr, dst_port, family=family),
+                timeout=self.config.connect_timeout,
+            )
+            self.active_writers.add(r_writer)
+            enable_tcp_keepalive(r_writer)
+        except Exception as exc:
+            self.stats.errors += 1
+            self.stats.log("ERR", f"TCP {dst_addr}:{dst_port} ({type(exc).__name__})")
+            c_writer.write(build_reply(REP_CONNECTION_REFUSED))
+            await c_writer.drain()
+            return
+
+        self.stats.tcp_total += 1
+        self.stats.tcp_active += 1
+        self.stats.log("TCP", f"-> {dst_addr}:{dst_port}")
+        try:
+            bind_sock = r_writer.get_extra_info("sockname") or ("0.0.0.0", 0)
+            c_writer.write(build_reply(REP_SUCCEEDED, bind_sock[0], bind_sock[1]))
+            await c_writer.drain()
+
+            t1 = asyncio.create_task(self._pipe(c_reader, r_writer, is_outbound=True))
+            t2 = asyncio.create_task(self._pipe(r_reader, c_writer, is_outbound=False))
+            self.active_tasks.update((t1, t2))
+            try:
+                await asyncio.gather(t1, t2, return_exceptions=True)
+            finally:
+                for t in (t1, t2):
+                    if not t.done():
+                        t.cancel()
+                    self.active_tasks.discard(t)
         finally:
-            self.teardown()
+            self.stats.tcp_active = max(0, self.stats.tcp_active - 1)
+            if r_writer is not None:
+                self.active_writers.discard(r_writer)
+                try:
+                    r_writer.close()
+                    await asyncio.wait_for(r_writer.wait_closed(), timeout=0.5)
+                except Exception:
+                    pass
 
+    async def _handle_udp_associate(
+        self,
+        c_reader: asyncio.StreamReader,
+        c_writer: asyncio.StreamWriter,
+        peer_ip: str,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        local_sock = c_writer.get_extra_info("sockname")
+        bind_ip = local_sock[0] if local_sock else "0.0.0.0"
 
-async def run_server(config: Socks5Config) -> None:
-    loop = asyncio.get_running_loop()
-    stop_event = asyncio.Event()
-    stats = ServerStats(max_events=config.log_lines)
-    server = await asyncio.start_server(
-        lambda r, w: handle_client(r, w, config, stats),
-        host=config.host,
-        port=config.port,
-        reuse_address=True,
-    )
+        session = UDPRelaySession(
+            loop=loop,
+            stats=self.stats,
+            ipv4_only=self.config.ipv4_only,
+            allowed_client_ip=peer_ip,
+            active_tasks=self.active_tasks,
+        )
+        try:
+            client_family = socket.AF_INET6 if ":" in bind_ip else socket.AF_INET
+            c_tr, _ = await loop.create_datagram_endpoint(
+                lambda: _UDPClientProtocol(session),
+                local_addr=(bind_ip, 0),
+                family=client_family,
+            )
+            remote_family = socket.AF_INET if self.config.ipv4_only else socket.AF_INET
+            r_tr, _ = await loop.create_datagram_endpoint(
+                lambda: _UDPRemoteProtocol(session),
+                local_addr=("0.0.0.0", 0),
+                family=remote_family,
+            )
+            session.client_transport = c_tr
+            session.remote_transport = r_tr
+        except Exception as exc:
+            session.close()
+            self.stats.errors += 1
+            self.stats.log("ERR", f"UDP bind fail ({type(exc).__name__})")
+            c_writer.write(build_reply(REP_GENERAL_FAILURE))
+            await c_writer.drain()
+            return
 
-    stats.add_event(f"[SYS] Listening on {config.host}:{config.port} (TCP+UDP)", config.plain_log)
+        self.active_udp_sessions.add(session)
+        self.stats.udp_total += 1
+        self.stats.udp_active += 1
+        udp_port = session.client_transport.get_extra_info("sockname")[1]
+        self.stats.log("UDP", f"{peer_ip} relay :{udp_port}")
 
-    ui_task: Optional[asyncio.Task[None]] = None
-    if not config.plain_log and sys.stdout.isatty():
-        ui = _TerminalUI(config, stats, loop, stop_event)
+        try:
+            c_writer.write(build_reply(REP_SUCCEEDED, bind_ip, udp_port))
+            await c_writer.drain()
+            # TCP 제어 연결이 닫히거나 서버 종료 시까지 대기
+            while not self.stop_event.is_set():
+                chunk = await c_reader.read(1024)
+                if not chunk:
+                    break
+        except (asyncio.CancelledError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.stats.udp_active = max(0, self.stats.udp_active - 1)
+            self.active_udp_sessions.discard(session)
+            session.close()
+
+    async def handle_client(
+        self, c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter
+    ) -> None:
+        peer = c_writer.get_extra_info("peername")
+        peer_ip = peer[0] if peer else ""
+        enable_tcp_keepalive(c_writer)
+        try:
+            if not await self._authenticate(c_reader, c_writer, peer_ip):
+                return
+
+            ver, cmd, _, atyp = await c_reader.readexactly(4)
+            if ver != SOCKS_VERSION:
+                return
+
+            target = await self._read_address(c_reader, atyp)
+            if target is None:
+                c_writer.write(build_reply(REP_ATYP_NOT_SUPPORTED))
+                await c_writer.drain()
+                return
+
+            dst_addr, dst_port = target
+            if cmd == CMD_CONNECT:
+                await self._handle_tcp_connect(c_reader, c_writer, dst_addr, dst_port)
+            elif cmd == CMD_UDP_ASSOCIATE:
+                await self._handle_udp_associate(c_reader, c_writer, peer_ip)
+            else:
+                self.stats.errors += 1
+                self.stats.log("ERR", f"Unsupported CMD={cmd}")
+                c_writer.write(build_reply(REP_CMD_NOT_SUPPORTED))
+                await c_writer.drain()
+        except (
+            asyncio.IncompleteReadError,
+            ConnectionResetError,
+            BrokenPipeError,
+            OSError,
+            asyncio.CancelledError,
+        ):
+            pass
+        finally:
+            self.active_writers.discard(c_writer)
+            try:
+                c_writer.close()
+                await asyncio.wait_for(c_writer.wait_closed(), timeout=0.5)
+            except Exception:
+                pass
+
+    async def serve(self) -> None:
+        loop = asyncio.get_running_loop()
+        server = await asyncio.start_server(
+            self._client_connected_cb, self.config.host, self.config.port
+        )
+        ui = DashboardUI(self.config, self.stats, self.stop_event, loop)
+        ui.setup()
+        self.stats.log("SYS", f"Listening on {self.config.host}:{self.config.port}")
+
         ui_task = asyncio.create_task(ui.run())
-    elif not config.plain_log:
-        print(f"SOCKS5 listening on {config.host}:{config.port} (non-TTY, using plain log)", flush=True)
-        config.plain_log = True
 
-    try:
-        async with server:
-            await stop_event.wait()
-    finally:
-        if ui_task is not None:
+        try:
+            await self.stop_event.wait()
+        finally:
+            # 1) 새 연결 수락 중단
+            server.close()
+
+            # 2) 이미 연결된 클라이언트 TCP 소켓 즉시 강제 종료
+            if hasattr(server, "abort_clients"):
+                server.abort_clients()
+            for w in list(self.active_writers):
+                try:
+                    w.close()
+                except Exception:
+                    pass
+
+            # 3) 열려 있는 UDP 릴레이 세션 즉시 종료
+            for sess in list(self.active_udp_sessions):
+                sess.close()
+            self.active_udp_sessions.clear()
+
+            # 4) UI 및 실행 중인 모든 중계 태스크 취소 후 대기
             ui_task.cancel()
-            await asyncio.gather(ui_task, return_exceptions=True)
+            tasks_to_cancel = list(self.active_tasks) + [ui_task]
+            for t in tasks_to_cancel:
+                if not t.done():
+                    t.cancel()
+            if tasks_to_cancel:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*tasks_to_cancel, return_exceptions=True),
+                        timeout=1.5,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+
+            # 5) wait_closed() 무한 대기 방지 타임아웃
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+
+            ui.teardown()
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Zero-dependency asyncio SOCKS5 proxy server with TCP+UDP, dashboard, and OLED screensaver."
-    )
-    parser.add_argument(
-        "--host",
-        default=DEFAULT_HOST,
-        help=f"Bind address (default: {DEFAULT_HOST})",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=DEFAULT_PORT,
-        help=f"Bind port (default: {DEFAULT_PORT})",
-    )
-    parser.add_argument("--user", default=None, help="Optional username for RFC 1929 auth")
-    parser.add_argument("--password", default=None, help="Optional password for RFC 1929 auth")
-    parser.add_argument("--timeout", type=float, default=10.0, help="Upstream connect timeout in seconds")
-    parser.add_argument(
-        "--ipv4-only",
-        action="store_true",
-        help="Force IPv4 resolution (helps on flaky IPv6/tethering networks)",
-    )
-    parser.add_argument(
-        "--lines",
-        type=int,
-        default=DEFAULT_LOG_LINES,
-        help=f"Number of recent log lines in dashboard (default: {DEFAULT_LOG_LINES})",
-    )
-    parser.add_argument(
-        "--screensaver",
-        type=int,
-        default=DEFAULT_SCREENSAVER_SEC,
-        help=f"Idle seconds before OLED screensaver activates; 0 to disable (default: {DEFAULT_SCREENSAVER_SEC})",
-    )
-    parser.add_argument(
-        "--plain",
-        action="store_true",
-        help="Disable fixed dashboard/screensaver and print plain scrolling logs",
-    )
+def parse_args() -> Socks5Config:
+    parser = argparse.ArgumentParser(description="Lightweight SOCKS5 server for iOS a-Shell")
+    parser.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Bind port (default: {DEFAULT_PORT})")
+    parser.add_argument("--user", default=None, help="Optional SOCKS5 username")
+    parser.add_argument("--password", default=None, help="Optional SOCKS5 password")
+    parser.add_argument("--ipv4-only", action="store_true", help="Force IPv4 for outbound connections")
+    parser.add_argument("--timeout", type=float, default=10.0, help="Outbound connect timeout (sec)")
+    parser.add_argument("--lines", type=int, default=10, help="Dashboard log line count (default: 10)")
+    parser.add_argument("--screensaver", type=int, default=60, help="OLED screensaver idle sec (0=off)")
+    parser.add_argument("--plain", action="store_true", help="Disable ANSI dashboard and use plain logs")
     args = parser.parse_args()
-    if (args.user is None) != (args.password is None):
-        parser.error("--user and --password must be provided together.")
-    return args
-
-
-def main() -> None:
-    args = parse_args()
-    config = Socks5Config(
+    return Socks5Config(
         host=args.host,
         port=args.port,
         username=args.user,
         password=args.password,
-        timeout=args.timeout,
         ipv4_only=args.ipv4_only,
-        log_lines=args.lines,
-        plain_log=args.plain,
-        screensaver_sec=args.screensaver,
+        connect_timeout=args.timeout,
+        lines=args.lines,
+        screensaver=args.screensaver,
+        plain=args.plain,
     )
+
+
+def main() -> None:
+    config = parse_args()
+    srv = Socks5Server(config)
+
+    # a-Shell mini의 Python 3.13 재사용 구조에서 스레드 꼬임 방지를 위해 루프를 명시 관리
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    task = loop.create_task(run_server(config))
+
+    def _on_signal(*_args) -> None:
+        loop.call_soon_threadsafe(srv.stop_event.set)
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except Exception:
+                pass
+
     try:
-        loop.run_until_complete(task)
+        loop.run_until_complete(srv.serve())
     except KeyboardInterrupt:
-        task.cancel()
-        try:
-            loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
-        except Exception:
-            pass
-        print("\nServer stopped.")
+        pass
     finally:
+        # 이벤트 루프 종료 전 잔여 pending 태스크 일괄 취소 및 수거
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            try:
+                loop.run_until_complete(
+                    asyncio.wait_for(
+                        asyncio.gather(*pending, return_exceptions=True),
+                        timeout=1.5,
+                    )
+                )
+            except Exception:
+                pass
         try:
             loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        try:
             loop.run_until_complete(loop.shutdown_default_executor())
         except Exception:
             pass
         loop.close()
+        print("Server stopped.")
 
 
 if __name__ == "__main__":
