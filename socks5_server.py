@@ -3,7 +3,8 @@
 Lightweight SOCKS5 server (RFC 1928 / RFC 1929) for iOS a-Shell / a-Shell mini.
 - Standard library only (asyncio)
 - TCP CONNECT (CMD=1) & UDP ASSOCIATE (CMD=3)
-- Optional username/password auth, --ipv4-only, TCP keepalive, half-close
+- IPv4 only (outbound), optional username/password auth, TCP keepalive, half-close
+- Reopens the listening socket when iOS reclaims it while the app is suspended
 - 10-line fixed ANSI dashboard (alternate screen buffer) & OLED screensaver
 - Safe forced shutdown (no hang on active clients, no pending task warnings)
 """
@@ -14,6 +15,7 @@ import argparse
 import asyncio
 from collections import deque
 from dataclasses import dataclass
+import errno
 import os
 import random
 import select
@@ -53,6 +55,12 @@ REP_CONNECTION_REFUSED = 0x05
 REP_CMD_NOT_SUPPORTED = 0x07
 REP_ATYP_NOT_SUPPORTED = 0x08
 
+HANDSHAKE_TIMEOUT = 10.0  # 접속 후 SOCKS 요청을 마칠 때까지 허용하는 시간(초)
+HALF_CLOSE_IDLE = 30.0  # 한쪽이 닫힌 뒤 반대쪽이 조용해도 유지하는 시간(초)
+LISTEN_CHECK_INTERVAL = 5.0  # 리슨 소켓 상태 점검 주기(초)
+LISTEN_RETRY_DELAY = 1.0  # 리슨 소켓 재오픈 재시도 간격(초)
+SUSPEND_GAP = 10.0  # 점검이 이만큼 늦어지면 앱이 일시 중단됐던 것으로 판단(초)
+
 
 @dataclass
 class Socks5Config:
@@ -60,7 +68,6 @@ class Socks5Config:
     port: int = DEFAULT_PORT
     username: Optional[str] = None
     password: Optional[str] = None
-    ipv4_only: bool = False
     connect_timeout: float = 10.0
     lines: int = 10
     screensaver: int = 60
@@ -193,13 +200,11 @@ class UDPRelaySession:
         self,
         loop: asyncio.AbstractEventLoop,
         stats: Stats,
-        ipv4_only: bool,
         allowed_client_ip: str,
         active_tasks: set[asyncio.Task],
     ):
         self.loop = loop
         self.stats = stats
-        self.ipv4_only = ipv4_only
         self.allowed_client_ip = allowed_client_ip
         self.active_tasks = active_tasks
         self.client_transport: Optional[asyncio.DatagramTransport] = None
@@ -217,6 +222,8 @@ class UDPRelaySession:
         if parsed is None:
             return
         dst_host, dst_port, payload = parsed
+        if ":" in dst_host:  # IPv6 주소는 지원하지 않음
+            return
         self.stats.out_bytes += len(payload)
 
         # IP 주소면 바로 전송, 도메인이면 비동기 해석 후 전송
@@ -226,13 +233,6 @@ class UDPRelaySession:
             return
         except OSError:
             pass
-        if not self.ipv4_only:
-            try:
-                socket.inet_pton(socket.AF_INET6, dst_host)
-                self.remote_transport.sendto(payload, (dst_host, dst_port))
-                return
-            except OSError:
-                pass
 
         task = self.loop.create_task(self._resolve_and_send(dst_host, dst_port, payload))
         self.active_tasks.add(task)
@@ -242,8 +242,9 @@ class UDPRelaySession:
         if self._closed or self.remote_transport is None:
             return
         try:
-            family = socket.AF_INET if self.ipv4_only else socket.AF_UNSPEC
-            infos = await self.loop.getaddrinfo(host, port, family=family, type=socket.SOCK_DGRAM)
+            infos = await self.loop.getaddrinfo(
+                host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM
+            )
             if infos and not self._closed and self.remote_transport is not None:
                 target = infos[0][4][:2]
                 self.remote_transport.sendto(payload, target)
@@ -369,8 +370,7 @@ class DashboardUI:
             return
         cols = max(30, shutil.get_terminal_size(fallback=(60, 20)).columns)
         auth_label = "AUTH" if self.config.username else "NO-AUTH"
-        ip_label = "IPv4" if self.config.ipv4_only else "IPv4/6"
-        header1 = f"SOCKS5 {self.config.host}:{self.config.port} [{auth_label}|{ip_label}] (q: quit)"
+        header1 = f"SOCKS5 {self.config.host}:{self.config.port} [{auth_label}|IPv4] (q: quit)"
         header2 = (
             f"Traffic: {self.stats.traffic_str()} | "
             f"TCP:{self.stats.tcp_active}/{self.stats.tcp_total} "
@@ -440,6 +440,9 @@ class Socks5Server:
         self.active_tasks: set[asyncio.Task] = set()
         self.active_writers: set[asyncio.StreamWriter] = set()
         self.active_udp_sessions: set[UDPRelaySession] = set()
+        self._server: Optional[asyncio.Server] = None
+        self._listener_failed = asyncio.Event()
+        self._last_fd_error = 0.0
 
     def _client_connected_cb(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -459,25 +462,63 @@ class Socks5Server:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         is_outbound: bool,
-    ) -> None:
+        last_data: list[float],
+    ) -> bool:
+        """한 방향을 중계한다. 정상 EOF로 끝나면 True, 연결 오류면 False."""
         try:
             while True:
                 data = await reader.read(65536)
                 if not data:
                     break
+                last_data[0] = time.monotonic()
                 if is_outbound:
                     self.stats.out_bytes += len(data)
                 else:
                     self.stats.in_bytes += len(data)
                 writer.write(data)
                 await writer.drain()
+                last_data[0] = time.monotonic()
             if writer.can_write_eof():
                 try:
                     writer.write_eof()
                 except Exception:
                     pass
-        except (ConnectionResetError, BrokenPipeError, OSError, asyncio.CancelledError):
-            pass
+            return True
+        except Exception:
+            return False
+
+    async def _relay(
+        self,
+        c_reader: asyncio.StreamReader,
+        c_writer: asyncio.StreamWriter,
+        r_reader: asyncio.StreamReader,
+        r_writer: asyncio.StreamWriter,
+    ) -> None:
+        last_data = [time.monotonic()]
+        tasks = {
+            asyncio.create_task(self._pipe(c_reader, r_writer, True, last_data)),
+            asyncio.create_task(self._pipe(r_reader, c_writer, False, last_data)),
+        }
+        self.active_tasks.update(tasks)
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if not all(t.result() for t in done):
+                return  # 연결 오류: 반대 방향도 바로 정리
+
+            # 한쪽만 정상 종료(half-close): 반대쪽은 데이터가 오가는 동안만 유지
+            last_data[0] = time.monotonic()
+            while pending:
+                remaining = last_data[0] + HALF_CLOSE_IDLE - time.monotonic()
+                if remaining <= 0:
+                    c_writer.transport.abort()
+                    r_writer.transport.abort()
+                    return
+                _, pending = await asyncio.wait(pending, timeout=remaining)
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.active_tasks.difference_update(tasks)
 
     async def _authenticate(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer_ip: str
@@ -542,10 +583,9 @@ class Socks5Server:
         dst_port: int,
     ) -> None:
         r_writer: Optional[asyncio.StreamWriter] = None
-        family = socket.AF_INET if self.config.ipv4_only else 0
         try:
             r_reader, r_writer = await asyncio.wait_for(
-                asyncio.open_connection(dst_addr, dst_port, family=family),
+                asyncio.open_connection(dst_addr, dst_port, family=socket.AF_INET),
                 timeout=self.config.connect_timeout,
             )
             self.active_writers.add(r_writer)
@@ -565,16 +605,7 @@ class Socks5Server:
             c_writer.write(build_reply(REP_SUCCEEDED, bind_sock[0], bind_sock[1]))
             await c_writer.drain()
 
-            t1 = asyncio.create_task(self._pipe(c_reader, r_writer, is_outbound=True))
-            t2 = asyncio.create_task(self._pipe(r_reader, c_writer, is_outbound=False))
-            self.active_tasks.update((t1, t2))
-            try:
-                await asyncio.gather(t1, t2, return_exceptions=True)
-            finally:
-                for t in (t1, t2):
-                    if not t.done():
-                        t.cancel()
-                    self.active_tasks.discard(t)
+            await self._relay(c_reader, c_writer, r_reader, r_writer)
         finally:
             self.stats.tcp_active = max(0, self.stats.tcp_active - 1)
             if r_writer is not None:
@@ -598,7 +629,6 @@ class Socks5Server:
         session = UDPRelaySession(
             loop=loop,
             stats=self.stats,
-            ipv4_only=self.config.ipv4_only,
             allowed_client_ip=peer_ip,
             active_tasks=self.active_tasks,
         )
@@ -609,11 +639,10 @@ class Socks5Server:
                 local_addr=(bind_ip, 0),
                 family=client_family,
             )
-            remote_family = socket.AF_INET if self.config.ipv4_only else socket.AF_INET
             r_tr, _ = await loop.create_datagram_endpoint(
                 lambda: _UDPRemoteProtocol(session),
                 local_addr=("0.0.0.0", 0),
-                family=remote_family,
+                family=socket.AF_INET,
             )
             session.client_transport = c_tr
             session.remote_transport = r_tr
@@ -646,6 +675,25 @@ class Socks5Server:
             self.active_udp_sessions.discard(session)
             session.close()
 
+    async def _handshake(
+        self, c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter, peer_ip: str
+    ) -> Optional[tuple[int, str, int]]:
+        """인증과 요청 읽기를 마치고 (cmd, 주소, 포트)를 반환한다. 거부하면 None."""
+        if not await self._authenticate(c_reader, c_writer, peer_ip):
+            return None
+
+        ver, cmd, _, atyp = await c_reader.readexactly(4)
+        if ver != SOCKS_VERSION:
+            return None
+
+        target = await self._read_address(c_reader, atyp)
+        # UDP ASSOCIATE의 주소는 클라이언트 쪽 주소라서 IPv6(::)여도 허용
+        if target is None or (cmd == CMD_CONNECT and atyp == ATYP_IPV6):
+            c_writer.write(build_reply(REP_ATYP_NOT_SUPPORTED))
+            await c_writer.drain()
+            return None
+        return cmd, target[0], target[1]
+
     async def handle_client(
         self, c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter
     ) -> None:
@@ -653,20 +701,18 @@ class Socks5Server:
         peer_ip = peer[0] if peer else ""
         enable_tcp_keepalive(c_writer)
         try:
-            if not await self._authenticate(c_reader, c_writer, peer_ip):
+            try:
+                request = await asyncio.wait_for(
+                    self._handshake(c_reader, c_writer, peer_ip), timeout=HANDSHAKE_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                self.stats.errors += 1
+                self.stats.log("ERR", f"{peer_ip} handshake timeout")
+                return
+            if request is None:
                 return
 
-            ver, cmd, _, atyp = await c_reader.readexactly(4)
-            if ver != SOCKS_VERSION:
-                return
-
-            target = await self._read_address(c_reader, atyp)
-            if target is None:
-                c_writer.write(build_reply(REP_ATYP_NOT_SUPPORTED))
-                await c_writer.drain()
-                return
-
-            dst_addr, dst_port = target
+            cmd, dst_addr, dst_port = request
             if cmd == CMD_CONNECT:
                 await self._handle_tcp_connect(c_reader, c_writer, dst_addr, dst_port)
             elif cmd == CMD_UDP_ASSOCIATE:
@@ -692,21 +738,98 @@ class Socks5Server:
             except Exception:
                 pass
 
-    async def serve(self) -> None:
-        loop = asyncio.get_running_loop()
-        server = await asyncio.start_server(
+    async def _open_listener(self) -> None:
+        self._listener_failed.clear()
+        self._server = await asyncio.start_server(
             self._client_connected_cb, self.config.host, self.config.port
         )
+
+    def _on_loop_exception(self, loop: asyncio.AbstractEventLoop, context: dict) -> None:
+        # 회수된 리슨 소켓에서 accept()가 계속 실패하면 asyncio가 오류를 무한 출력하므로
+        # 바로 닫고 감시 태스크가 다시 열게 한다.
+        if isinstance(context.get("exception"), OSError) and "_accept_connection" in str(
+            context.get("message", "")
+        ):
+            if self._server is not None:
+                self._server.close()
+            self._listener_failed.set()
+            return
+        if "out of system resource" in str(context.get("message", "")):
+            # 파일 디스크립터 부족: asyncio가 1초 뒤 재시도하므로 같은 오류는 한 번만 기록
+            now = time.monotonic()
+            if now - self._last_fd_error > 1.0:
+                self.stats.errors += 1
+                self.stats.log("ERR", "Too many open connections")
+            self._last_fd_error = now
+            return
+        loop.default_exception_handler(context)
+
+    async def _listener_alive(self) -> bool:
+        """리슨 소켓에 직접 접속해 보고 실제로 접속을 받는지 확인한다."""
+        if self._server is None or not self._server.sockets:
+            return False
+        try:
+            listener = self._server.sockets[0]
+            addr = listener.getsockname()
+            if addr[0] == "0.0.0.0":
+                addr = ("127.0.0.1", addr[1])
+            with socket.socket(listener.family, socket.SOCK_STREAM) as probe:
+                probe.setblocking(False)
+                await asyncio.wait_for(
+                    asyncio.get_running_loop().sock_connect(probe, addr), timeout=2.0
+                )
+            return True
+        except asyncio.TimeoutError:
+            return False
+        except OSError as exc:
+            # 파일 디스크립터 부족은 리슨 소켓 문제가 아님
+            return exc.errno in (errno.EMFILE, errno.ENFILE)
+
+    async def _watch_listener(self) -> None:
+        """iOS가 앱 일시 중단 중에 리슨 소켓을 회수하면 다시 연다."""
+        while True:
+            checked_at = time.time()
+            try:
+                await asyncio.wait_for(self._listener_failed.wait(), LISTEN_CHECK_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
+            suspended = time.time() - checked_at > LISTEN_CHECK_INTERVAL + SUSPEND_GAP
+            if not suspended and not self._listener_failed.is_set() and await self._listener_alive():
+                continue
+
+            if self._server is not None:
+                self._server.close()
+            reported = False
+            while True:
+                try:
+                    await self._open_listener()
+                    break
+                except OSError as exc:
+                    if not reported:
+                        reported = True
+                        self.stats.errors += 1
+                        self.stats.log("ERR", f"Listen failed, retrying ({exc.strerror or exc})")
+                    await asyncio.sleep(LISTEN_RETRY_DELAY)
+            self.stats.log("SYS", f"Listener reopened on {self.config.host}:{self.config.port}")
+
+    async def serve(self) -> None:
+        loop = asyncio.get_running_loop()
+        await self._open_listener()
+        loop.set_exception_handler(self._on_loop_exception)
         ui = DashboardUI(self.config, self.stats, self.stop_event, loop)
         ui.setup()
         self.stats.log("SYS", f"Listening on {self.config.host}:{self.config.port}")
 
         ui_task = asyncio.create_task(ui.run())
+        watch_task = asyncio.create_task(self._watch_listener())
 
         try:
             await self.stop_event.wait()
         finally:
-            # 1) 새 연결 수락 중단
+            # 1) 리슨 소켓 감시와 새 연결 수락 중단
+            watch_task.cancel()
+            await asyncio.gather(watch_task, return_exceptions=True)
+            server = self._server
             server.close()
 
             # 2) 이미 연결된 클라이언트 TCP 소켓 즉시 강제 종료
@@ -753,7 +876,7 @@ def parse_args() -> Socks5Config:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Bind port (default: {DEFAULT_PORT})")
     parser.add_argument("--user", default=None, help="Optional SOCKS5 username")
     parser.add_argument("--password", default=None, help="Optional SOCKS5 password")
-    parser.add_argument("--ipv4-only", action="store_true", help="Force IPv4 for outbound connections")
+    parser.add_argument("--ipv4-only", action="store_true", help="No effect: always IPv4 (kept for old commands)")
     parser.add_argument("--timeout", type=float, default=10.0, help="Outbound connect timeout (sec)")
     parser.add_argument("--lines", type=int, default=10, help="Dashboard log line count (default: 10)")
     parser.add_argument("--screensaver", type=int, default=60, help="OLED screensaver idle sec (0=off)")
@@ -764,7 +887,6 @@ def parse_args() -> Socks5Config:
         port=args.port,
         username=args.user,
         password=args.password,
-        ipv4_only=args.ipv4_only,
         connect_timeout=args.timeout,
         lines=args.lines,
         screensaver=args.screensaver,
