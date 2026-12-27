@@ -6,6 +6,7 @@ Lightweight SOCKS5 server (RFC 1928 / RFC 1929) for iOS a-Shell / a-Shell mini.
 - IPv4 only (outbound), optional username/password auth, TCP keepalive, half-close
 - Reopens the listening socket when iOS reclaims it while the app is suspended
 - 10-line fixed ANSI dashboard (alternate screen buffer) & OLED screensaver
+- Plays/pauses a local audio file through iOS AVAudioPlayer (p key)
 - Safe forced shutdown (no hang on active clients, no pending task warnings)
 """
 
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 from collections import deque
 from dataclasses import dataclass
 import errno
@@ -35,6 +37,7 @@ except ImportError:
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9876
+DEFAULT_MEDIA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "silence.m4a")
 
 SOCKS_VERSION = 5
 AUTH_NO_AUTH = 0x00
@@ -60,6 +63,7 @@ HALF_CLOSE_IDLE = 30.0  # 한쪽이 닫힌 뒤 반대쪽이 조용해도 유지�
 LISTEN_CHECK_INTERVAL = 5.0  # 리슨 소켓 상태 점검 주기(초)
 LISTEN_RETRY_DELAY = 1.0  # 리슨 소켓 재오픈 재시도 간격(초)
 SUSPEND_GAP = 10.0  # 점검이 이만큼 늦어지면 앱이 일시 중단됐던 것으로 판단(초)
+MEDIA_CHECK_INTERVAL = 5.0  # 전화 등으로 끊긴 재생을 다시 잇는 점검 주기(초)
 
 
 @dataclass
@@ -72,6 +76,8 @@ class Socks5Config:
     lines: int = 10
     screensaver: int = 60
     plain: bool = False
+    media: str = DEFAULT_MEDIA
+    play: bool = False
 
 
 class Stats:
@@ -101,6 +107,165 @@ class Stats:
 
     def traffic_str(self) -> str:
         return f"In={self._fmt_mb(self.in_bytes)}  Out={self._fmt_mb(self.out_bytes)}"
+
+
+class MediaError(Exception):
+    pass
+
+
+class ObjC:
+    """ctypes로 iOS의 Objective-C 메서드를 호출하는 최소한의 도구."""
+
+    def __init__(self) -> None:
+        lib = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        ctypes.CDLL("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
+        for name, restype, argtypes in (
+            ("objc_getClass", ctypes.c_void_p, [ctypes.c_char_p]),
+            ("sel_registerName", ctypes.c_void_p, [ctypes.c_char_p]),
+            ("objc_autoreleasePoolPush", ctypes.c_void_p, []),
+            ("objc_autoreleasePoolPop", None, [ctypes.c_void_p]),
+        ):
+            function = getattr(lib, name)
+            function.restype = restype
+            function.argtypes = argtypes
+        self.lib = lib
+
+    def cls(self, name: str) -> int:
+        found = self.lib.objc_getClass(name.encode())
+        if not found:
+            raise MediaError(f"{name} not available")
+        return found
+
+    def send(self, target, selector: str, *args, restype=ctypes.c_void_p, argtypes=()):
+        # arm64에서는 objc_msgSend를 메서드의 실제 형식으로 바꿔 불러야 한다.
+        prototype = ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p, *argtypes)
+        function = ctypes.cast(self.lib.objc_msgSend, prototype)
+        return function(target, self.lib.sel_registerName(selector.encode()), *args)
+
+    def error_text(self, error: ctypes.c_void_p) -> str:
+        if not error.value:
+            return "unknown error"
+        description = self.send(error, "localizedDescription")
+        text = self.send(description, "UTF8String", restype=ctypes.c_char_p)
+        return (text or b"").decode("utf-8", "replace")
+
+
+class MediaPlayer:
+    """오디오 파일 하나를 반복 재생한다. iOS 기능은 처음 재생할 때 불러온다."""
+
+    MIX_WITH_OTHERS = 1
+
+    def __init__(self, path: str, stats: Stats):
+        self.path = path
+        self.stats = stats
+        self.name = os.path.basename(path)
+        self.available = os.path.isfile(path)
+        self.state = "stopped"  # 사용자가 원하는 상태: stopped / playing / paused
+        self._objc: Optional[ObjC] = None
+        self._player: Optional[int] = None
+        self._session: Optional[int] = None
+
+    def toggle(self) -> None:
+        if self.state == "playing":
+            self.pause()
+        else:
+            self.play()
+
+    def play(self) -> None:
+        resuming = self.state == "paused"
+        try:
+            self._start()
+        except (MediaError, OSError, AttributeError) as exc:
+            self.stats.errors += 1
+            self.stats.log("ERR", f"Media: {exc}")
+            return
+        self.state = "playing"
+        self.stats.log("MEDIA", f"{'Resumed' if resuming else 'Playing'} {self.name}")
+
+    def pause(self) -> None:
+        if self._player:
+            self._objc.send(self._player, "pause", restype=None)
+        self.state = "paused"
+        self.stats.log("MEDIA", f"Paused {self.name}")
+
+    def recover(self) -> None:
+        """전화나 다른 앱 때문에 iOS가 멈춘 재생을 다시 시작한다."""
+        if self.state != "playing":
+            return
+        if self._player and self._objc.send(self._player, "isPlaying", restype=ctypes.c_bool):
+            return
+        try:
+            self._start()
+        except MediaError:
+            return  # 통화 중 등 아직 재생할 수 없음: 다음 점검 때 다시 시도
+        self.stats.log("MEDIA", f"Recovered {self.name}")
+
+    def close(self) -> None:
+        self._release_player()
+        if self._session:
+            error_ref = ctypes.POINTER(ctypes.c_void_p)
+            self._objc.send(self._session, "setActive:error:", False, None,
+                            restype=ctypes.c_bool, argtypes=(ctypes.c_bool, error_ref))
+            self._set_mixing(0)
+            self._session = None
+        self.state = "stopped"
+
+    def _start(self) -> None:
+        if not os.path.isfile(self.path):
+            raise MediaError(f"file not found: {self.name}")
+        self.available = True
+        if self._objc is None:
+            self._objc = ObjC()
+        pool = self._objc.lib.objc_autoreleasePoolPush()
+        try:
+            if not self._player:
+                self._open_player()
+            self._activate_session()
+            if not self._objc.send(self._player, "play", restype=ctypes.c_bool):
+                self._release_player()  # 다음 시도 때 플레이어를 새로 만든다
+                raise MediaError("could not start playback")
+        finally:
+            self._objc.lib.objc_autoreleasePoolPop(pool)
+
+    def _open_player(self) -> None:
+        objc = self._objc
+        ptr = ctypes.c_void_p
+        ns_path = objc.send(objc.cls("NSString"), "stringWithUTF8String:",
+                            os.path.abspath(self.path).encode("utf-8"),
+                            argtypes=(ctypes.c_char_p,))
+        url = objc.send(objc.cls("NSURL"), "fileURLWithPath:", ns_path, argtypes=(ptr,))
+        error = ptr()
+        player = objc.send(objc.send(objc.cls("AVAudioPlayer"), "alloc"),
+                           "initWithContentsOfURL:error:", url, ctypes.byref(error),
+                           argtypes=(ptr, ctypes.POINTER(ptr)))
+        if not player:
+            raise MediaError(f"cannot open {self.name}: {objc.error_text(error)}")
+        objc.send(player, "setNumberOfLoops:", -1, restype=None, argtypes=(ctypes.c_long,))
+        self._player = player
+
+    def _activate_session(self) -> None:
+        objc = self._objc
+        if not self._session:
+            self._session = objc.send(objc.cls("AVAudioSession"), "sharedInstance")
+            # 다른 앱의 소리를 끊지 않고, 다른 앱이 재생을 시작해도 함께 재생되게 한다.
+            self._set_mixing(self.MIX_WITH_OTHERS)
+        error = ctypes.c_void_p()
+        if not objc.send(self._session, "setActive:error:", True, ctypes.byref(error),
+                         restype=ctypes.c_bool,
+                         argtypes=(ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p))):
+            raise MediaError(f"audio session: {objc.error_text(error)}")
+
+    def _set_mixing(self, options: int) -> None:
+        ptr = ctypes.c_void_p
+        category = self._objc.send(self._session, "category")
+        self._objc.send(self._session, "setCategory:withOptions:error:", category, options, None,
+                        restype=ctypes.c_bool, argtypes=(ptr, ctypes.c_ulong, ctypes.POINTER(ptr)))
+
+    def _release_player(self) -> None:
+        if self._player:
+            self._objc.send(self._player, "stop", restype=None)
+            self._objc.send(self._player, "release", restype=None)
+            self._player = None
 
 
 def enable_tcp_keepalive(writer: asyncio.StreamWriter) -> None:
@@ -280,9 +445,11 @@ class DashboardUI:
         stats: Stats,
         stop_event: asyncio.Event,
         loop: asyncio.AbstractEventLoop,
+        media: MediaPlayer,
     ):
         self.config = config
         self.stats = stats
+        self.media = media
         self.stop_event = stop_event
         self.loop = loop
         self.enabled = (not config.plain) and sys.stdout.isatty() and sys.stdin.isatty()
@@ -364,6 +531,12 @@ class DashboardUI:
         # 대시보드 상태에서 q/Q 입력 시 정상 종료
         if b"q" in data or b"Q" in data:
             self.stop_event.set()
+            return
+
+        # p/P: 재생 <-> 일시정지 (ESC로 시작하는 탭, 기능 키 입력은 제외)
+        if not data.startswith(b"\x1b") and (b"p" in data or b"P" in data):
+            self.media.toggle()
+            self.render_dashboard()
 
     def render_dashboard(self) -> None:
         if not self.enabled or self.screensaver_active:
@@ -377,7 +550,11 @@ class DashboardUI:
             f"UDP:{self.stats.udp_active}/{self.stats.udp_total} "
             f"ERR:{self.stats.errors}"
         )
-        sep = "-" * min(cols, 72)
+        media_label = ""
+        if self.media.available:
+            action = {"stopped": "play", "playing": "pause", "paused": "resume"}[self.media.state]
+            media_label = f"-- Media: {self.media.state} (p: {action}) "
+        sep = media_label.ljust(min(cols, 72), "-")
 
         buf = ["\x1b[H"]
         for line in (header1, header2, sep):
@@ -436,6 +613,7 @@ class Socks5Server:
     def __init__(self, config: Socks5Config):
         self.config = config
         self.stats = Stats(max_logs=config.lines, plain=config.plain)
+        self.media = MediaPlayer(config.media, self.stats)
         self.stop_event = asyncio.Event()
         self.active_tasks: set[asyncio.Task] = set()
         self.active_writers: set[asyncio.StreamWriter] = set()
@@ -812,23 +990,33 @@ class Socks5Server:
                     await asyncio.sleep(LISTEN_RETRY_DELAY)
             self.stats.log("SYS", f"Listener reopened on {self.config.host}:{self.config.port}")
 
+    async def _watch_media(self) -> None:
+        while True:
+            await asyncio.sleep(MEDIA_CHECK_INTERVAL)
+            self.media.recover()
+
     async def serve(self) -> None:
         loop = asyncio.get_running_loop()
         await self._open_listener()
         loop.set_exception_handler(self._on_loop_exception)
-        ui = DashboardUI(self.config, self.stats, self.stop_event, loop)
+        ui = DashboardUI(self.config, self.stats, self.stop_event, loop, self.media)
         ui.setup()
         self.stats.log("SYS", f"Listening on {self.config.host}:{self.config.port}")
 
         ui_task = asyncio.create_task(ui.run())
         watch_task = asyncio.create_task(self._watch_listener())
+        media_task = asyncio.create_task(self._watch_media())
+        if self.config.play:
+            self.media.play()
 
         try:
             await self.stop_event.wait()
         finally:
             # 1) 리슨 소켓 감시와 새 연결 수락 중단
             watch_task.cancel()
-            await asyncio.gather(watch_task, return_exceptions=True)
+            media_task.cancel()
+            await asyncio.gather(watch_task, media_task, return_exceptions=True)
+            self.media.close()
             server = self._server
             server.close()
 
@@ -881,6 +1069,8 @@ def parse_args() -> Socks5Config:
     parser.add_argument("--lines", type=int, default=10, help="Dashboard log line count (default: 10)")
     parser.add_argument("--screensaver", type=int, default=60, help="OLED screensaver idle sec (0=off)")
     parser.add_argument("--plain", action="store_true", help="Disable ANSI dashboard and use plain logs")
+    parser.add_argument("--media", default=DEFAULT_MEDIA, help="Audio file for the p key (default: silence.m4a)")
+    parser.add_argument("--play", action="store_true", help="Start playing the audio file at launch")
     args = parser.parse_args()
     return Socks5Config(
         host=args.host,
@@ -891,6 +1081,8 @@ def parse_args() -> Socks5Config:
         lines=args.lines,
         screensaver=args.screensaver,
         plain=args.plain,
+        media=args.media,
+        play=args.play,
     )
 
 
